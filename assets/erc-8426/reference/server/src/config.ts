@@ -95,28 +95,38 @@ export interface ServerConfig {
   ///  the issuer pays.
   mintGasCeiling: number;
 
-  /// The documented time after which pending is ended: a mint that has not
-  ///  been mined this long after a node first took it has its transaction
-  ///  nonce used up by a cancellation, sent again at a higher fee each time
-  ///  this many seconds pass. Pending then ends once the cancellation (or the
-  ///  mint, whichever the chain takes) is `mintDepthBlocks` deep.
+  /// The documented time within which pending ends. It runs from when the
+  ///  record of the mint is written. A mint whose transaction nonce is not
+  ///  consumed this long after that has the nonce used up by a cancellation,
+  ///  sent again at a higher fee each time this many seconds pass (at most
+  ///  six, the last at `mintFeeCeilingGwei`). Pending then ends once the
+  ///  cancellation (or the mint, whichever the chain takes) is
+  ///  `mintDepthBlocks` deep.
   ///
-  ///  The time holds while all of these do, and the pending answer carries
-  ///  `delayed: true` while one of them does not:
-  ///   - the minter can pay (a send the node refuses is not sent, and no time
-  ///     is counted until one is taken);
-  ///   - a node answers reads (an error is never read as an answer);
-  ///   - the store takes writes;
-  ///   - something advances the line: a request, or the timer in server.ts;
-  ///   - the chain includes a cancellation at one of the fees offered (six,
-  ///     each above the last).
-  ///  A mint whose transaction nonce was consumed by a transaction this
-  ///  server did not record ends without an operator: once that is
-  ///  `mintDepthBlocks` deep, the Contract's logs over the blocks in which it
-  ///  was consumed decide (no mint to the account: not minted). What an
-  ///  operator does where a condition does not hold is restore it: fund the
-  ///  minter, or send a transaction at the stuck nonce by hand.
+  ///  The time holds while these three conditions do, which this server does
+  ///  not control, and the pending answer carries `delayed: true` while one of
+  ///  them does not, and for no other reason:
+  ///   - a node answers (a read or a send that gets no answer is never read as
+  ///     one);
+  ///   - the chain includes transactions;
+  ///   - the fee stays under `mintFeeCeilingGwei`.
+  ///  Everything else is the server's to keep, and is no condition: the
+  ///  minter can pay (a send the node refuses for lack of funds is not sent,
+  ///  the time runs all the same, and once the minter can pay the mint, or
+  ///  past this time a cancellation, goes out at the recorded nonce); the
+  ///  store takes writes; and something carries the line forward (each request
+  ///  does, and server.ts runs a timer). A mint whose transaction nonce was
+  ///  consumed by a transaction this server did not record ends without an
+  ///  operator: once that is `mintDepthBlocks` deep, the Contract's logs over
+  ///  the blocks in which it was consumed decide (no mint to the account: not
+  ///  minted).
   mintCancelAfterSeconds: number;
+
+  /// The fee ceiling, a number stated in gwei per gas: no transaction at a
+  ///  mint's transaction nonce offers more, and the last cancellation offers
+  ///  exactly this. While the fee the chain asks is above it, the documented
+  ///  time does not hold and the pending answer says `delayed`.
+  mintFeeCeilingGwei: number;
 
   /// The documented repeat window of a mint request, counted from when the
   ///  mint's outcome was decided. The number trades two things. It is how
@@ -157,6 +167,7 @@ export function defaultConfig(overrides: Partial<ServerConfig> = {}): ServerConf
     mintDepthBlocks: 12,
     mintCancelAfterSeconds: 120,
     mintGasCeiling: 500_000,
+    mintFeeCeilingGwei: 200,
     mintRepeatWindowSeconds: 600,
     mintRequirePickupHash: false,
   };

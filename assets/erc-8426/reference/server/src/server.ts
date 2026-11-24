@@ -1,4 +1,4 @@
-import { createPublicClient, http, getAddress, isAddressEqual, type Address, type Hex } from "viem";
+import { createPublicClient, http, getAddress, isAddressEqual, parseGwei, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { defaultConfig, type ManifestMode } from "./config.js";
@@ -54,7 +54,7 @@ function main(): void {
         console.warn("MINT_ALLOWLIST is not set: the mint endpoint mints once for any account that asks.");
       }
       mint = {
-        chain: publicClientMintChain(client, minter, config.contract, config.chainId),
+        chain: publicClientMintChain(client, minter, config.contract, config.chainId, parseGwei(String(config.mintFeeCeilingGwei))),
         store: createMintStore(),
         eligible: allowlist && ((account: Address) => allowlist.some((entry) => isAddressEqual(entry, account))),
       };

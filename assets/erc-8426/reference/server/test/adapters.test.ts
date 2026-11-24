@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { createPublicClient, custom, getAddress, http, HttpRequestError, TimeoutError, type PublicClient } from "viem";
+import { createPublicClient, custom, getAddress, http, HttpRequestError, parseGwei, parseTransaction, TimeoutError, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
-import { publicClientMintChain, SendRefused } from "../src/mintChain.js";
+import { MAX_CANCELLATIONS, publicClientMintChain, SendRefused } from "../src/mintChain.js";
 import { publicClientChainReader } from "../src/chainReader.js";
 import { publicClientSignatureVerifier, VerifierUnavailable } from "../src/verifiers.js";
 
@@ -93,6 +93,28 @@ describe("the production mint chain: a send the node refused, in the words nodes
 
   it("takes a node that already has the transaction as sent", async () => {
     expect(await send(rpcError(-32000, "already known"))).toEqual({ returned: undefined });
+  });
+});
+
+describe("the production mint chain: the fee ceiling stated as a number", () => {
+  // The node estimates a base fee of 1 gwei and a tip of 1 gwei, so a mint
+  // offers a little over 2 gwei and each cancellation twice the one before.
+  const ceiling = parseGwei("3");
+  const chain = publicClientMintChain(clientAnswering({}), minter, CONTRACT, 1, ceiling);
+  const fee = async (signed: Promise<{ raw: `0x${string}` }>) => {
+    const tx = parseTransaction((await signed).raw);
+    return { maxFeePerGas: tx.maxFeePerGas!, maxPriorityFeePerGas: tx.maxPriorityFeePerGas! };
+  };
+
+  it("never signs a fee above the ceiling, and signs the last cancellation at the ceiling", async () => {
+    const mint = await fee(chain.signMint(holder.address, 0n, 100_000n));
+    expect(mint.maxFeePerGas < ceiling).toBe(true);
+    for (let attempt = 0; attempt < MAX_CANCELLATIONS; attempt += 1) {
+      const cancel = await fee(chain.signCancel(0n, attempt));
+      expect(cancel.maxFeePerGas <= ceiling).toBe(true);
+      expect(cancel.maxPriorityFeePerGas <= cancel.maxFeePerGas).toBe(true);
+    }
+    expect((await fee(chain.signCancel(0n, MAX_CANCELLATIONS - 1))).maxFeePerGas).toBe(ceiling);
   });
 });
 

@@ -655,15 +655,18 @@ describe("the chain decides the outcome", () => {
     expect(h.chain.mintsSent()).toHaveLength(1);
   });
 
-  it("a store write that fails after the mint landed delays the answer: never not_minted, never a second mint", async () => {
+  it("a store write that fails after the mint landed leaves the answer pending: never not_minted, never a second mint, and never delayed", async () => {
     const h = build();
     const { again } = await begin(h);
     settle(h);
     // The mint is deep enough to decide, and the store cannot take the write.
+    // A store is not one of the stated conditions of the documented time (a
+    // node that answers, a chain that includes transactions, a fee under the
+    // ceiling), so the pending answer does not say delayed for it.
     h.store.throwUpdates = 1;
     const delayed = await again();
     expect(delayed.status).toBe(202);
-    expect(delayed.body).toEqual({ pending: true, delayed: true });
+    expect(delayed.body).toEqual({ pending: true });
     const answer = await again();
     expect(answer.status).toBe(200);
     expect(answer.body.tokenId).toBe("1");
@@ -845,21 +848,36 @@ describe("pending, and how it ends", () => {
     expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
   });
 
-  it("says delayed, with a longer Retry-After, while a documented condition for ending the mint does not hold", async () => {
+  it("says delayed, with a longer Retry-After, while a stated condition of the documented time does not hold", async () => {
     const h = build();
     const waiting = await begin(h);
     expect(waiting.first.body).toEqual({ pending: true });
     expect(waiting.first.headers["retry-after"]).toBe("5");
-    // The minter cannot pay.
-    h.chain.refuseSends = true;
-    const unpaid = await begin(h);
-    expect(unpaid.first.status).toBe(202);
-    expect(unpaid.first.body).toEqual({ pending: true, delayed: true });
-    expect(unpaid.first.headers["retry-after"]).toBe("60");
-    // A mint queued behind a delayed one is delayed with it.
-    h.chain.refuseSends = false;
+    // The node does not answer for the mint ahead in the line.
     h.chain.failReceipts = true;
-    expect((await unpaid.again()).body).toEqual({ pending: true, delayed: true });
+    const queued = await begin(h);
+    expect(queued.first.status).toBe(202);
+    expect(queued.first.body).toEqual({ pending: true, delayed: true });
+    expect(queued.first.headers["retry-after"]).toBe("60");
+    // A mint queued behind a delayed one is delayed with it, and both are
+    // pending without delayed once the node answers again.
+    expect((await waiting.again()).body).toEqual({ pending: true, delayed: true });
+    h.chain.failReceipts = false;
+    expect((await queued.again()).body).toEqual({ pending: true });
+  });
+
+  it("a store write that fails while the line is carried forward is not a stated condition: the record stays pending and nothing says delayed", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    h.chain.mine();
+    // The store throws once, on the next write the line makes.
+    h.store.throwUpdates = 1;
+    settle(h);
+    expect(await advanceLine(h.deps)).toBe(false);
+    expect((await h.store.all())[0]?.state).toBe("open");
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenId).toBe("1");
   });
 
   it("stays pending, and says delayed, while the Contract's logs cannot be read for a transaction nonce consumed by a transaction not on the record", async () => {
@@ -919,26 +937,58 @@ describe("pending, and how it ends", () => {
     expect((await h.store.all()).map((r) => r.state)).toEqual(["not_minted", "minted"]);
   });
 
-  it("does not count a send the node refused as sent: no clock runs toward cancellation, and the mint goes out for the same proof when the minter can send", async () => {
+  it("does not count a send the node refused as sent, and a minter that cannot pay is no condition: no delayed, and the same mint goes out at the recorded nonce once it can pay", async () => {
     const h = build();
     // The minter has run out of funds: the node refuses the transaction.
     h.chain.refuseSends = true;
     const { first, again } = await begin(h);
     expect(first.status).toBe(202);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 10));
-    // Long past the documented time, the holder is still told pending, and
-    // nothing has been cancelled, because nothing was ever on its way.
-    expect((await again()).body).toEqual({ pending: true, delayed: true });
-    expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
+    // The issuer keeps its minter able to pay: an empty minter is not a
+    // stated condition of the documented time, so nothing says delayed.
+    expect(first.body).toEqual({ pending: true });
+    expect(first.headers["retry-after"]).toBe("5");
+    // Nothing reached a node. The signed mint is on record, unsent.
     expect(h.chain.sends).toHaveLength(0);
-    // The minter is funded again: the same mint goes out.
+    expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds / 2));
+    expect((await again()).body).toEqual({ pending: true });
+    // The minter is funded again, inside the documented time: the very bytes
+    // on record go out, at the transaction nonce on the record.
     h.chain.refuseSends = false;
-    expect((await again()).status).toBe(202);
+    expect((await again()).body).toEqual({ pending: true });
+    const record = (await h.store.all())[0]!;
+    expect(h.chain.sends.map((tx) => [tx.hash, tx.nonce])).toEqual([[record.sent[0]!.hash, record.txNonce]]);
     settle(h);
     const answer = await again();
     expect(answer.status).toBe(200);
     expect(answer.body.tokenId).toBe("1");
     expect(h.chain.mintsSent()).toHaveLength(1);
+  });
+
+  it("runs the documented time for a minter that cannot pay: once it can, a cancellation goes out at the recorded nonce, and the answer is pending until that is settled", async () => {
+    const h = build();
+    h.chain.refuseSends = true;
+    const { signer, again } = await begin(h);
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 10));
+    // Long past the documented time. Signed bytes for the nonce are still
+    // unconsumed: never not_minted, never delayed, and the mint still counts.
+    for (let i = 0; i < 3; i += 1) {
+      expect((await again()).body).toEqual({ pending: true });
+    }
+    expect((await getChallenge(h, signer.address)).status).toBe(202);
+    expect(h.chain.sends).toHaveLength(0);
+    // The minter can pay again. The documented time has passed, so what goes
+    // out at the recorded nonce is a cancellation, not the mint.
+    h.chain.refuseSends = false;
+    expect((await again()).body).toEqual({ pending: true });
+    const record = (await h.store.all())[0]!;
+    expect(h.chain.sends.map((tx) => [tx.kind, tx.nonce])).toEqual([["cancel", record.txNonce]]);
+    h.chain.mine();
+    // Consumed and not yet settled: still pending.
+    expect((await again()).body).toEqual({ pending: true });
+    h.chain.mine(DEPTH);
+    expect((await again()).body).toEqual({ error: "not_minted" });
+    expect(h.chain.mintsSent()).toHaveLength(0);
   });
 
   it("ends pending with no request at all, when the line is advanced on a timer", async () => {

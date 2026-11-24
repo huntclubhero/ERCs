@@ -3,6 +3,7 @@ import {
   getAddress,
   keccak256,
   parseAbiItem,
+  parseGwei,
   TransactionReceiptNotFoundError,
   zeroAddress,
   type Address,
@@ -12,6 +13,7 @@ import {
 } from "viem";
 
 import { isRevert } from "./chainReader.js";
+import { defaultConfig } from "./config.js";
 
 /// The chain as the mint endpoint sees it (First issuance at mint).
 ///
@@ -85,15 +87,22 @@ export interface MintChain {
 }
 
 /// Thrown by `send` when the node definitely refused the transaction, for
-///  example because the minter cannot pay for it. Nothing was sent: the mint
-///  is not on its way, so no clock runs toward its cancellation, and the
-///  same bytes are handed over again once the minter can send.
+///  example because the minter cannot pay for it. Nothing was sent, but that
+///  node has seen the signed bytes and may pass them on, so the mint stays
+///  pending and its documented time runs: once the minter can send, what is
+///  on record at that transaction nonce goes out (the mint, or past the
+///  documented time a cancellation). An empty minter is not a stated
+///  condition of the documented time; the issuer keeps its minter funded.
 export class SendRefused extends Error {
   constructor(message: string) {
     super(message);
     this.name = "SendRefused";
   }
 }
+
+/// Most cancellations ever signed for one transaction nonce. Each offers a
+///  higher fee than the last, and the last offers the fee ceiling itself.
+export const MAX_CANCELLATIONS = 6;
 
 /// topic0 of ERC-721 `Transfer(address,address,uint256)`.
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -164,14 +173,26 @@ const MINT_ABI = [
 ///
 ///  Fees: a mint offers what the node estimates at signing time. A
 ///  cancellation offers twice that, doubled again for each earlier attempt, so
-///  that it outbids the mint it replaces; a deployment bounds that with a
-///  ceiling of its own.
-export function publicClientMintChain(client: PublicClient, account: LocalAccount, contract: Address, chainId: number): MintChain {
+///  that it outbids the mint it replaces. No transaction ever offers more per
+///  gas than `feeCeiling` (the documented `mintFeeCeilingGwei`), and the last
+///  cancellation offers exactly that: once it is on its way and still not
+///  included, the fee stays above the ceiling or the chain is not including
+///  transactions, the two stated conditions it can fail on.
+export function publicClientMintChain(
+  client: PublicClient,
+  account: LocalAccount,
+  contract: Address,
+  chainId: number,
+  feeCeiling: bigint = parseGwei(String(defaultConfig().mintFeeCeilingGwei)),
+): MintChain {
   const sign = async (
     tx: { to: Address; data?: Hex; gas: bigint; nonce: bigint },
     feeMultiple: bigint,
+    atCeiling = false,
   ): Promise<SignedTransaction> => {
     const fees = await client.estimateFeesPerGas();
+    const lower = (a: bigint, b: bigint) => (a < b ? a : b);
+    const maxFeePerGas = atCeiling ? feeCeiling : lower(fees.maxFeePerGas * feeMultiple, feeCeiling);
     const raw = await account.signTransaction({
       type: "eip1559",
       chainId,
@@ -179,8 +200,8 @@ export function publicClientMintChain(client: PublicClient, account: LocalAccoun
       data: tx.data,
       gas: tx.gas,
       nonce: Number(tx.nonce),
-      maxFeePerGas: fees.maxFeePerGas * feeMultiple,
-      maxPriorityFeePerGas: fees.maxPriorityFeePerGas * feeMultiple,
+      maxFeePerGas,
+      maxPriorityFeePerGas: lower(fees.maxPriorityFeePerGas * feeMultiple, maxFeePerGas),
     });
     return { hash: keccak256(raw), raw };
   };
@@ -222,7 +243,7 @@ export function publicClientMintChain(client: PublicClient, account: LocalAccoun
 
     signCancel(txNonce, attempt) {
       // A transfer of nothing to the minter itself.
-      return sign({ to: account.address, gas: 21_000n, nonce: txNonce }, 2n ** BigInt(attempt + 1));
+      return sign({ to: account.address, gas: 21_000n, nonce: txNonce }, 2n ** BigInt(attempt + 1), attempt >= MAX_CANCELLATIONS - 1);
     },
 
     async send(raw) {

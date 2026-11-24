@@ -77,6 +77,8 @@ export interface MintRecord {
   /// Hash of the proof's pickup value: the one sent with the challenge
   ///  request, or else the one the first presentation carried.
   pickupHash: string;
+  /// When the record was written: the mint is pending from here, and the
+  ///  documented time before a cancellation is counted from here.
   createdAtMs: number;
   /// The account the mint is sent from and the transaction nonce it is sent
   ///  at. Absent only where nothing is ever sent.
@@ -89,11 +91,6 @@ export interface MintRecord {
   sinceBlock?: bigint;
   /// Everything sent at `txNonce`, each recorded before it is sent.
   sent: SentTransaction[];
-  /// When a node first took something sent at `txNonce`, or may have. The
-  ///  documented time before a cancellation is counted from here. Absent while
-  ///  every send was definitely refused: nothing is on its way, and nothing is
-  ///  cancelled.
-  sentAtMs?: number;
   /// Taken from the chain when the outcome is decided, never earlier.
   tokenId?: string;
   mintBlock?: bigint;
