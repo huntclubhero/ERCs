@@ -65,6 +65,11 @@ export interface MintChain {
   readonly minter: Address;
   /// The newest block the node has.
   head(): Promise<bigint>;
+  /// The newest block the node has, with the time it was made (its own
+  ///  timestamp, in milliseconds) and its base fee per gas where the chain
+  ///  has one: what tells, directly, whether the chain is making blocks and
+  ///  whether the fee is above the ceiling.
+  latestBlock(): Promise<LatestBlock>;
   /// How many of the minter's transactions are mined as of `block`: the next
   ///  transaction nonce to be consumed. This is the only count of the
   ///  minter's nonce there is; the server stores none.
@@ -110,6 +115,13 @@ export interface MintChain {
   ///  the record is found to have consumed it. Throws when the logs, or the
   ///  transaction behind one of them, cannot be read.
   mintsTo(account: Address, fromBlock: bigint, toBlock: bigint): Promise<MintFound[]>;
+}
+
+/// The newest block, as `latestBlock` reads it.
+export interface LatestBlock {
+  number: bigint;
+  timestampMs: number;
+  baseFeePerGas?: bigint;
 }
 
 /// A mint found in the Contract's logs, with the transaction that made it.
@@ -335,6 +347,11 @@ export function publicClientMintChain(
 
     head() {
       return client.getBlockNumber({ cacheTime: 0 });
+    },
+
+    async latestBlock() {
+      const block = await client.getBlock({ blockTag: "latest" });
+      return { number: block.number, timestampMs: Number(block.timestamp) * 1000, baseFeePerGas: block.baseFeePerGas ?? undefined };
     },
 
     async nonceAt(block) {

@@ -135,6 +135,11 @@ export interface MintRecord {
   ///  (`delayed`), and whether a send at its nonce was refused for lack of
   ///  funds (`unpaid`). Written by mint.ts only where it changed.
   verdict?: { delayed: boolean; unpaid?: true; atMs: number };
+  /// When a node first took a send at the record's nonce after a refusal for
+  ///  lack of funds ended `unpaid`. The documented time runs from here, not
+  ///  from `createdAtMs`: the time before it ran out on the server, and only
+  ///  that time is excused.
+  paidSinceMs?: number;
   /// An answer of this record issues acquisition URLs to the account: written
   ///  before any is issued, so a repeat can tell they were retired even where
   ///  `manifestUrl` could not be written.

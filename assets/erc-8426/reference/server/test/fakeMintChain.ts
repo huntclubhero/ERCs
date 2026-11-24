@@ -30,6 +30,10 @@ import type { CommitInput, MintRecord, MintStore } from "../src/mintStore.js";
 ///     minter cannot pay).
 ///   - `mintFromElsewhere`, `useMinterNonce`, `transfer`: things that happen
 ///     on the chain outside this server's record.
+///   - `baseFeePerGas`: the base fee of every block (1 gwei unless set).
+///   - a clock, passed to the constructor: every block is stamped with the
+///     time it is made, so a test can have the chain stop making blocks.
+///     Without one, blocks carry no time and the head always reads as new.
 
 interface FakeTx {
   hash: Hex;
@@ -94,19 +98,32 @@ export class FakeMintChain implements MintChain, ChainReader {
   cancelFloors: Array<Fees | undefined> = [];
   /// Every transaction nonce the server said is decided.
   settledNonces: bigint[] = [];
+  baseFeePerGas = 1_000_000_000n;
 
-  // blocks[0] is the empty genesis block; blocks[n] holds block n.
+  // blocks[0] is the empty genesis block; blocks[n] holds block n, made at
+  // stamps[n] by the clock.
   private blocks: FakeTx[][] = [[]];
+  private stamps: number[];
   private pool: FakeTx[] = [];
   private failing = false;
   private elsewhereNonce = 0n;
 
-  constructor(private readonly contract: Address) {}
+  constructor(
+    private readonly contract: Address,
+    private readonly clock?: () => number,
+  ) {
+    this.stamps = [clock?.() ?? 0];
+  }
 
   // What the server calls.
 
   async head(): Promise<bigint> {
     return this.nodeHead();
+  }
+
+  async latestBlock(): Promise<{ number: bigint; timestampMs: number; baseFeePerGas: bigint }> {
+    const head = this.nodeHead();
+    return { number: head, timestampMs: this.clock ? this.stamps[Number(head)]! : Number.MAX_SAFE_INTEGER, baseFeePerGas: this.baseFeePerGas };
   }
 
   async nonceAt(block: bigint): Promise<bigint> {
@@ -209,8 +226,13 @@ export class FakeMintChain implements MintChain, ChainReader {
         // Everything else waiting at that nonce can never be included now.
         this.pool = this.pool.filter((p) => !(p.from === tx.from && p.nonce === tx.nonce));
       }
-      this.blocks.push(block);
+      this.pushBlock(block);
     }
+  }
+
+  private pushBlock(txs: FakeTx[]): void {
+    this.blocks.push(txs);
+    this.stamps.push(this.clock?.() ?? 0);
   }
 
   dropPool(): void {
@@ -227,9 +249,10 @@ export class FakeMintChain implements MintChain, ChainReader {
   ///  it was.
   reorganize(depth: number, reorder: (txs: FakeTx[]) => FakeTx[]): void {
     const removed = this.blocks.splice(this.blocks.length - depth, depth);
-    this.blocks.push(reorder(removed.flat()));
+    this.stamps.splice(this.stamps.length - depth, depth);
+    this.pushBlock(reorder(removed.flat()));
     for (let i = 1; i < depth; i += 1) {
-      this.blocks.push([]);
+      this.pushBlock([]);
     }
   }
 
@@ -256,7 +279,7 @@ export class FakeMintChain implements MintChain, ChainReader {
 
   /// The token changes hands, in a block of its own.
   transfer(tokenId: string, to: Address): void {
-    this.blocks.push([this.decode(this.sign({ from: to, nonce: 0n, kind: "transfer", to, tokenId, gas: 0n }).raw)]);
+    this.pushBlock([this.decode(this.sign({ from: to, nonce: 0n, kind: "transfer", to, tokenId, gas: 0n }).raw)]);
   }
 
   /// The mints the minter account has handed to the node, each counted once.

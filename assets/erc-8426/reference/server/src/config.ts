@@ -199,10 +199,17 @@ export const MAX_CANCELLATIONS = 6;
 ///     answer);
 ///   - the chain includes transactions: a block at least every
 ///     `mintBlockSeconds`, and a transaction at the fee ceiling in the block
-///     after it is sent;
-///   - the fee stays under `mintFeeCeilingGwei` (a last cancellation, at the
-///     ceiling, that the node refuses for a fee below the base fee, or that
-///     is still not included a whole period after a node first took it).
+///     after it is sent (read from the head block's own timestamp: a head
+///     older than `mintBlockSeconds` plus `MINT_BLOCK_SLACK_SECONDS` by this
+///     server's clock does not hold it);
+///   - the fee stays under `mintFeeCeilingGwei` (read from the head block's
+///     base fee: one above the ceiling does not hold it; and a last
+///     cancellation, at the ceiling, that the node refuses for a fee below
+///     the base fee, or that is still not included a whole period after a
+///     node first took it, shows one of these two does not hold).
+///  The head is read once for each step of the line and by the mint
+///  challenge endpoint, so both endpoints say `delayed` for these from the
+///  first step that sees them, before any cancellation.
 ///  Pending that outlives this number while the chain is read can only mean
 ///  that one of them does not hold, so such an answer says `delayed` too.
 ///
@@ -222,6 +229,15 @@ export const MAX_CANCELLATIONS = 6;
 /// How often server.ts carries the minter's line forward when no request
 ///  does, in seconds.
 export const MINT_LINE_TIMER_SECONDS = 15;
+
+/// How much older than `mintBlockSeconds` the head block may be, by its own
+///  timestamp against this server's clock, before the chain counts as not
+///  including transactions and the pending answer says `delayed`: room for
+///  the two clocks to differ, for a block to reach the node, and for one
+///  missed block. A gap inside the slack is not reported as such; should it
+///  make pending outlive the documented time, the answer past that time
+///  says `delayed`.
+export const MINT_BLOCK_SLACK_SECONDS = 12;
 
 /// The assumption the documented time rests on: the line's timer plus one
 ///  block is less than `mintFirstCancellationSeconds`, so that a cancellation

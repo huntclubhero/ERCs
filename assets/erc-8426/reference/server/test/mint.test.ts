@@ -5,7 +5,7 @@ import type { Express } from "express";
 import type { Address } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 
-import { assertMintTiming, defaultConfig, MAX_CANCELLATIONS, MINT_LINE_TIMER_SECONDS, mintPendingBoundSeconds, type ServerConfig } from "../src/config.js";
+import { assertMintTiming, defaultConfig, MAX_CANCELLATIONS, MINT_BLOCK_SLACK_SECONDS, MINT_LINE_TIMER_SECONDS, mintPendingBoundSeconds, type ServerConfig } from "../src/config.js";
 import { createNonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
@@ -29,11 +29,13 @@ interface Proof {
 ///  reader, a mint store that can be made to fail, and the shared clock.
 function build(
   overrides: Partial<ServerConfig> = {},
-  options: { eligible?: MintDeps["eligible"]; verifier?: SignatureVerifier; slowStore?: (store: MintStore) => MintStore } = {},
+  options: { eligible?: MintDeps["eligible"]; verifier?: SignatureVerifier; slowStore?: (store: MintStore) => MintStore; blockTimes?: boolean } = {},
 ) {
   const config = defaultConfig({ manifestMode: "gated", mintDepthBlocks: DEPTH, ...overrides });
   const clock = createClock();
-  const chain = new FakeMintChain(config.contract);
+  // With `blockTimes`, every block carries the time it was made, so a test can
+  // have the chain stop making blocks; without, the head always reads as new.
+  const chain = new FakeMintChain(config.contract, options.blockTimes ? clock.now : undefined);
   const store = flaky(createMintStore());
   const passStore = createPassStore(config, clock.now);
   const verifier = options.verifier ?? eoaSignatureVerifier();
@@ -1027,6 +1029,62 @@ describe("pending, and how it ends", () => {
     h.clock.advance(seconds(documentedTime(h.config) - 1));
     expect((await again()).body).toEqual({ pending: true });
     h.clock.advance(seconds(2));
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+  });
+
+  it("says delayed while the chain makes no blocks, read from the head's own time, long before the documented time, at both endpoints", async () => {
+    const h = build({ mintDepthBlocks: 12 }, { blockTimes: true });
+    const { signer, again } = await begin(h);
+    h.chain.mine(1);
+    // A block may be up to mintBlockSeconds plus the documented slack old.
+    h.clock.advance(seconds(h.config.mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS));
+    expect((await again()).body).toEqual({ pending: true });
+    expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, tokenIds: [] });
+    h.clock.advance(1);
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    h.clock.advance(seconds(300));
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, delayed: true, tokenIds: [] });
+    // Blocks again: the condition holds, and nothing says delayed.
+    h.chain.mine(1);
+    expect((await again()).body).toEqual({ pending: true });
+    expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, tokenIds: [] });
+  });
+
+  it("says delayed while the head's base fee is above the fee ceiling, before any cancellation, at both endpoints", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    const ceiling = BigInt(h.config.mintFeeCeilingGwei) * 1_000_000_000n;
+    h.chain.baseFeePerGas = ceiling;
+    expect((await again()).body).toEqual({ pending: true });
+    h.chain.baseFeePerGas = ceiling + 1n;
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, delayed: true, tokenIds: [] });
+    h.chain.baseFeePerGas = ceiling - 1n;
+    expect((await again()).body).toEqual({ pending: true });
+  });
+
+  it("says delayed for a chain that stops past the documented time where the minter once could not pay: unpaid ends once a node takes a send, and excuses only the time before", async () => {
+    const h = build({ mintDepthBlocks: 12 });
+    h.chain.refuseSends = true;
+    const { again } = await begin(h);
+    // Long past the documented time, unfunded: no delayed for that.
+    h.clock.advance(seconds(documentedTime(h.config) + 60));
+    expect((await again()).body).toEqual({ pending: true });
+    expect((await h.store.all())[0]?.verdict?.unpaid).toBe(true);
+    // Funded: a node takes what is newest on record, and the documented
+    // time runs again from here.
+    h.chain.refuseSends = false;
+    expect((await again()).body).toEqual({ pending: true });
+    const paidAt = h.clock.now();
+    const record = (await h.store.all())[0]!;
+    expect([record.verdict?.unpaid, record.paidSinceMs]).toEqual([undefined, paidAt]);
+    // Included, and then the chain stops (this chain carries no block times,
+    // so only the documented time can show it).
+    h.chain.mine(1);
+    h.clock.advance(seconds(documentedTime(h.config)));
+    expect((await again()).body).toEqual({ pending: true });
+    h.clock.advance(1);
     expect((await again()).body).toEqual({ pending: true, delayed: true });
   });
 

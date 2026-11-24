@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { isAddressEqual, type Address, type Hex } from "viem";
+import { isAddressEqual, parseGwei, type Address, type Hex } from "viem";
 
-import { mintPendingBoundSeconds, MAX_CANCELLATIONS, type ServerConfig } from "./config.js";
+import { mintPendingBoundSeconds, MAX_CANCELLATIONS, MINT_BLOCK_SLACK_SECONDS, type ServerConfig } from "./config.js";
 import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassManifest, PassStore } from "./passStore.js";
-import { mintedTokenIds, SendRefused, sendWasAnswered, type Fees, type MintChain } from "./mintChain.js";
+import { mintedTokenIds, SendRefused, sendWasAnswered, type Fees, type LatestBlock, type MintChain } from "./mintChain.js";
 import { mintsCountedIn, type GapTransaction, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
@@ -113,11 +113,12 @@ async function checkSignature(deps: MintDeps, address: Address, message: string,
 
 /// The pending answer. `delayed` says that a stated condition of the
 ///  documented time does not hold at the moment (a node does not answer; the
-///  chain has not included a transaction at the fee ceiling, so it includes
-///  no transactions or the fee is above the ceiling; or pending has outlived
-///  the documented time while the chain answers, which only those can
-///  cause), and nothing else: the holder is still told pending, with a longer `Retry-After`, and
-///  never `not_minted` or a new challenge.
+///  head block is older than a block time and the slack, or its base fee is
+///  above the ceiling; the chain has not included a transaction at the fee
+///  ceiling a whole period after a node took it; or pending has outlived the
+///  documented time while the chain answers), and nothing else: the holder
+///  is still told pending, with a longer `Retry-After`, and never
+///  `not_minted` or a new challenge.
 function pending(delayed = false): Outcome {
   return { status: 202, body: delayed ? { pending: true, delayed: true } : { pending: true } };
 }
@@ -195,13 +196,14 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   // The pending answer carries `delayed` while a stated condition does not
   // hold: as the line last found it for any of the account's pending mints
   // (each step writes its verdict on the record), past the documented time,
-  // or where this endpoint's own read of the head gets no answer.
+  // or where this endpoint's own read of the head gets no answer or shows
+  // the chain not making blocks or the fee above the ceiling.
   if (names.pending) {
     const open = records.filter((record) => record.state === "open");
     let delayed = open.some((record) => record.verdict?.delayed === true || pastDocumentedTime(record, config, now()));
     if (!delayed) {
       try {
-        await deps.mintChain.head();
+        delayed = !chainHolds(await deps.mintChain.latestBlock(), config, now());
       } catch {
         delayed = true;
       }
@@ -601,11 +603,23 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
 ///  `delayed`: a store that failed is not a stated condition.
 export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolean> {
   const nowMs = (deps.now ?? Date.now)();
+  const line = await deps.mintStore.open();
+  // Two stated conditions are read straight from the head, once for the
+  // whole line: the chain is making blocks, and the fee is under the
+  // ceiling. Where either does not hold, or the node does not answer, every
+  // pending place says `delayed`.
   let delayed = false;
+  if (line.length > 0) {
+    try {
+      delayed = !chainHolds(await deps.mintChain.latestBlock(), deps.config, nowMs);
+    } catch {
+      delayed = true;
+    }
+  }
   // The place of the pending record just before this one in the line: the
   // nonces between the two are no pending record's.
   let before: bigint | undefined;
-  for (const record of await deps.mintStore.open()) {
+  for (const record of line) {
     if (upTo !== undefined && record.txNonce! > upTo) {
       break;
     }
@@ -619,9 +633,25 @@ export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolea
       verdict = { delayed: error instanceof NodeUnanswered };
     }
     delayed = verdict.delayed || delayed;
-    await writeVerdict(deps, record, { delayed, unpaid: verdict.unpaid ?? record.verdict?.unpaid }, nowMs);
+    // `unpaid` holds from a refusal for lack of funds until a node takes a
+    // send at the record's nonce again; a step that sent nothing changes it
+    // not.
+    const wasUnpaid = record.verdict?.unpaid === true;
+    const unpaid = verdict.unpaid === true || (wasUnpaid && verdict.taken !== true);
+    await writeVerdict(deps, record, { delayed, ...(unpaid ? { unpaid: true as const } : {}) }, nowMs);
   }
   return delayed;
+}
+
+/// Whether the two stated conditions that the head shows hold: the head is
+///  no older than `mintBlockSeconds` plus `MINT_BLOCK_SLACK_SECONDS` (the
+///  chain is making blocks), and its base fee, where it has one, is not
+///  above `mintFeeCeilingGwei` (a transaction at the ceiling can be
+///  included).
+function chainHolds(block: LatestBlock, config: ServerConfig, nowMs: number): boolean {
+  const making = nowMs - block.timestampMs <= (config.mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS) * 1000;
+  const underCeiling = block.baseFeePerGas === undefined || block.baseFeePerGas <= parseGwei(String(config.mintFeeCeilingGwei));
+  return making && underCeiling;
 }
 
 /// Put the line's verdict for a record on the record, with its time, where it
@@ -637,8 +667,11 @@ async function writeVerdict(deps: MintDeps, record: MintRecord, verdict: { delay
   try {
     const fresh = await deps.mintStore.get(record.nonce);
     if (fresh?.state === "open") {
+      // Where `unpaid` ends, the documented time runs again from now.
+      const paid = fresh.verdict?.unpaid === true && !verdict.unpaid ? { paidSinceMs: nowMs } : {};
       await deps.mintStore.update(fresh.nonce, fresh.version, {
         verdict: verdict.unpaid ? { delayed: verdict.delayed, unpaid: true, atMs: nowMs } : { delayed: verdict.delayed, atMs: nowMs },
+        ...paid,
       });
     }
   } catch {
@@ -707,15 +740,21 @@ function settle(record: MintRecord, deps: MintDeps): void {
 ///  of the documented time does not hold for it right now. `unpaid`: the node
 ///  refused its send for lack of funds, so a documented time that runs out
 ///  on it ran out on the server, and says nothing of a stated condition.
+///  `taken`: a node took the send at the record's own nonce, which ends
+///  `unpaid`.
 interface Verdict {
   delayed: boolean;
   unpaid?: true;
+  taken?: true;
 }
 
 /// Whether pending has outlived the documented time (`mintPendingBoundSeconds`)
-///  for a record whose time did not run out on a minter that could not pay.
+///  for a record whose minter can pay. The time runs from when the record was
+///  written, or, for a record whose minter could not pay for a while, from
+///  when a node took a send at its nonce again: only the time it could not
+///  pay is excused.
 function pastDocumentedTime(record: MintRecord, config: ServerConfig, nowMs: number): boolean {
-  return nowMs - record.createdAtMs > mintPendingBoundSeconds(config) * 1000 && record.verdict?.unpaid !== true;
+  return nowMs - (record.paidSinceMs ?? record.createdAtMs) > mintPendingBoundSeconds(config) * 1000 && record.verdict?.unpaid !== true;
 }
 
 /// What the chain says became of a record's place in the minter's line.
@@ -861,7 +900,7 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
     }
   }
   const own = await sendOwn(written, deps, nowMs, next, cancelled, late);
-  return { delayed: own.delayed || gapVerdict.delayed, ...(own.unpaid || gapVerdict.unpaid ? { unpaid: true } : {}) };
+  return { delayed: own.delayed || gapVerdict.delayed, ...(own.unpaid || gapVerdict.unpaid ? { unpaid: true } : {}), ...(own.taken ? { taken: true } : {}) };
 }
 
 /// Hand one signed transaction to the node. Returns undefined where the node
@@ -926,10 +965,13 @@ async function sendOwn(record: MintRecord, deps: MintDeps, nowMs: number, next: 
   }
   // The last cancellation offers the fee ceiling. If a node took it a whole
   // period ago and the place is still not consumed, the fee is above the
-  // ceiling or the chain is not including transactions.
-  const takenAtMs = newest.takenAtMs ?? nowMs;
-  const wholePeriod = nowMs - takenAtMs >= deps.config.mintFirstCancellationSeconds * 1000;
-  return { delayed: late || (newest.kind === "cancel" && cancelled === MAX_CANCELLATIONS && wholePeriod) };
+  // ceiling or the chain is not including transactions, unless what holds
+  // it up is a minter that cannot pay: then the period runs from when that
+  // ended (`paidSinceMs`).
+  const excused = record.verdict?.unpaid === true;
+  const sinceMs = Math.max(newest.takenAtMs ?? nowMs, record.paidSinceMs ?? 0);
+  const wholePeriod = nowMs - sinceMs >= deps.config.mintFirstCancellationSeconds * 1000;
+  return { delayed: late || (!excused && newest.kind === "cancel" && cancelled === MAX_CANCELLATIONS && wholePeriod), taken: true };
 }
 
 /// The highest fee and the highest tip signed among these transactions, or
