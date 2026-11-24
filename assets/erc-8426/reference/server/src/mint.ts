@@ -53,9 +53,13 @@ export interface MintDeps {
   ///  newly generated key does not have": a deployment supplies that here (an
   ///  allowlist, a purchase, an invitation). When omitted every account is
   ///  admitted and only the limit applies, which is fit for a test network
-  ///  and nothing else. The function only reads. A rule that consumes
-  ///  something (an invite code) consumes it inside the store's commit, the
-  ///  one step in which the limit is applied and the record written.
+  ///  and nothing else. The function only reads, and is asked after the
+  ///  proof verifies and before the commit, not inside it: it counts nothing,
+  ///  so its answer for an account does not change between the two, while
+  ///  what the rule counts (the limit) is applied inside the commit. A rule
+  ///  that counts or consumes something (a supply, an invite code) does so
+  ///  inside the store's commit, the one step in which the limit is applied
+  ///  and the record written.
   eligible?: (account: Address) => boolean | Promise<boolean>;
   now?: () => number;
 }

@@ -24,4 +24,4 @@ npm install
 npx vitest run
 ```
 
-Expected: 34 contract tests and 197 server tests pass, and 3 server tests that need a real node are skipped.
+Expected: 34 contract tests and 217 server tests pass, and 3 server tests that need a real node are skipped.
