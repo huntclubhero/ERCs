@@ -4,11 +4,12 @@ import { privateKeyToAccount } from "viem/accounts";
 import { defaultConfig, type ManifestMode } from "./config.js";
 import { createNonceStore } from "./nonceStore.js";
 import { publicClientSignatureVerifier, type SignatureVerifier } from "./verifiers.js";
-import { publicClientChainReader, type ChainReader } from "./chainReader.js";
+import { publicClientBalanceReader, publicClientChainReader, type ChainReader } from "./chainReader.js";
 import { createPassStore } from "./passStore.js";
 import { publicClientMintChain } from "./mintChain.js";
 import { createMintStore } from "./mintStore.js";
 import { advanceLine } from "./mint.js";
+import { checkHoldings, createAccountPassStore } from "./erc1155.js";
 import { createApp, type AppDeps } from "./app.js";
 
 /// Bootstrap for running the reference server locally. It wires the production
@@ -21,11 +22,14 @@ import { createApp, type AppDeps } from "./app.js";
 ///  and public manifests still work; action authorization and gated manifests
 ///  fail only when they reach the chain, with a message saying to set RPC_URL.
 ///
-///  MINTER_KEY (the private key of the account that owns the Contract's
-///  `mint`) turns on the mint endpoint of First issuance at mint, and needs
-///  RPC_URL. Its eligibility rule is one mint per account for the accounts
-///  listed in MINT_ALLOWLIST (comma separated); without the list every
-///  account is admitted, which is fit for a test network only.
+///  Two parts are served only when asked for, and both need RPC_URL:
+///   - MINTER_KEY (the private key of the account that owns the Contract's
+///     `mint`) turns on the mint endpoint of First issuance at mint. Its
+///     eligibility rule is one mint per account for the accounts listed in
+///     MINT_ALLOWLIST (comma separated); without the list every account is
+///     admitted, which is fit for a test network only.
+///   - ERC1155_CONTRACT turns on the ERC-1155 binding for that Contract, with
+///     ERC1155_MINIMUM as the minimum holding (1 when unset).
 function main(): void {
   const config = defaultConfig({
     domain: process.env.DOMAIN ?? undefined,
@@ -38,6 +42,7 @@ function main(): void {
   let verifier: SignatureVerifier;
   let chain: ChainReader;
   let mint: AppDeps["mint"];
+  let erc1155: AppDeps["erc1155"];
   if (process.env.RPC_URL) {
     const client = createPublicClient({ transport: http(process.env.RPC_URL) });
     verifier = publicClientSignatureVerifier(client);
@@ -54,6 +59,14 @@ function main(): void {
         eligible: allowlist && ((account: Address) => allowlist.some((entry) => isAddressEqual(entry, account))),
       };
     }
+    if (process.env.ERC1155_CONTRACT) {
+      erc1155 = {
+        contract: getAddress(process.env.ERC1155_CONTRACT),
+        minimumHolding: BigInt(process.env.ERC1155_MINIMUM ?? "1"),
+        reader: publicClientBalanceReader(client),
+        passes: createAccountPassStore(config),
+      };
+    }
   } else {
     console.warn("RPC_URL is not set: action authorization and gated manifests will fail until it is.");
     verifier = { verify: () => rpcRequired() };
@@ -61,7 +74,7 @@ function main(): void {
   }
 
   const passStore = createPassStore(config);
-  const app = createApp({ config, nonces: createNonceStore(), verifier, chain, passStore, mint });
+  const app = createApp({ config, nonces: createNonceStore(), verifier, chain, passStore, mint, erc1155 });
 
   // Pending ends within the documented time only if something carries the
   // minter's line forward when no holder asks: a mint that does not land is
@@ -69,6 +82,11 @@ function main(): void {
   if (mint) {
     const mintDeps = { config, verifier, chain, passStore, mintChain: mint.chain, mintStore: mint.store, eligible: mint.eligible };
     setInterval(() => void advanceLine(mintDeps), 15_000);
+  }
+  // The holdings check: a fresh read over the accounts passes were issued to.
+  if (erc1155) {
+    const binding = erc1155;
+    setInterval(() => void checkHoldings(binding), 60_000);
   }
 
   const port = Number(process.env.PORT ?? 8787);

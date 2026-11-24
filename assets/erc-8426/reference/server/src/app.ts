@@ -7,7 +7,7 @@ import type { SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassStore, PassFormat } from "./passStore.js";
 import { buildChallengeMessage, generateSiweNonce } from "./siwe.js";
-import { normalizeTokenId } from "./caip.js";
+import { normalizeTokenId, type AssetNamespace } from "./caip.js";
 import { authorize, statusFor, type AuthorizeTarget } from "./authorize.js";
 import { authorizeCapabilityAction, capabilityStatusFor, resolveActionLink } from "./capability.js";
 import { executeAction } from "./actions.js";
@@ -15,6 +15,7 @@ import { createRepeatStore, requestKey, type Outcome, type RepeatStore } from ".
 import type { MintChain } from "./mintChain.js";
 import type { MintStore } from "./mintStore.js";
 import { mintChallenge, mintRequest, type MintDeps } from "./mint.js";
+import { readHolding, resolveAccountPass, type Erc1155Binding } from "./erc1155.js";
 
 export interface AppDeps {
   config: ServerConfig;
@@ -29,6 +30,9 @@ export interface AppDeps {
   ///  the mint endpoint is served only when a mint chain and a mint store are
   ///  supplied (see mint.ts).
   mint?: { chain: MintChain; store: MintStore; eligible?: MintDeps["eligible"] };
+  /// The ERC-1155 binding. Its routes are served only when it is supplied
+  ///  (see erc1155.ts).
+  erc1155?: Erc1155Binding;
   /// Injectable clock (epoch milliseconds), shared with `authorize` so the
   ///  whole request sees one consistent notion of "now".
   now?: () => number;
@@ -87,6 +91,7 @@ export function createApp(deps: AppDeps): Express {
     contract: Address;
     chainId: number;
     tokenId: string;
+    namespace?: AssetNamespace;
     action: string;
   }) => {
     const nonce = generateSiweNonce();
@@ -533,6 +538,91 @@ export function createApp(deps: AppDeps): Express {
     );
   }
 
+  if (deps.erc1155) {
+    const binding = deps.erc1155;
+
+    // GET /erc1155/manifest/:tokenId/challenge?address=<account>: the acquire
+    // challenge for one id of the ERC-1155 Contract. The token is named under
+    // the `erc1155` namespace, and the claimed account is always named: the
+    // pass is the pair's.
+    app.get(
+      "/erc1155/manifest/:tokenId/challenge",
+      wrap(async (req, res) => {
+        let tokenId: string;
+        let account: Address;
+        try {
+          tokenId = normalizeTokenId(String(req.params.tokenId));
+          account = getAddress(String(req.query.address ?? ""));
+        } catch {
+          res.status(400).json({ error: "invalid_request" });
+          return;
+        }
+        res.setHeader("Cache-Control", "no-store");
+        res.status(200).json(
+          issueChallenge({
+            account,
+            contract: binding.contract,
+            chainId: config.chainId,
+            tokenId,
+            namespace: "erc1155",
+            action: config.acquireAction,
+          }),
+        );
+      }),
+    );
+
+    // GET /erc1155/manifest/:tokenId: the gated manifest of the pair (this id,
+    // the proven account). The entitlement read is the balance at a head the
+    // node has just named, and that one read both admits the claim and dates
+    // the pass. Each entitled account is issued URLs of its own, and no
+    // claim retires the URLs of another account.
+    app.get(
+      "/erc1155/manifest/:tokenId",
+      wrap(async (req, res) => {
+        let tokenId: string;
+        try {
+          tokenId = normalizeTokenId(String(req.params.tokenId));
+        } catch {
+          res.status(400).json({ error: "invalid_request" });
+          return;
+        }
+        let block = 0n;
+        const gate = await checkGatedProof(readProofHeaders(req), tokenId, deps, config.acquireAction, async (account) => {
+          const holding = await readHolding(binding, tokenId, account);
+          block = holding.block;
+          if (!holding.entitled) {
+            // A "below the minimum" older than the account's own pass comes
+            // from a node behind the one that admitted it: no verdict, so it
+            // is thrown as a read that could not be taken. Otherwise the loss
+            // is real, and it is acted on here, on the request that found it.
+            const dated = binding.passes.issuedAt(tokenId, account);
+            if (dated !== undefined && block < dated) {
+              throw new Error("read older than the pass");
+            }
+            binding.passes.lost(tokenId, account, block);
+          }
+          return holding.entitled;
+        });
+        if (!gate.ok) {
+          refuse(res, gate.status, gate.challenge ? { error: gate.error, challenge: gate.challenge } : { error: gate.error });
+          return;
+        }
+        res.setHeader("Cache-Control", "no-store");
+        res.status(200).json(binding.passes.claim(tokenId, gate.account, block));
+      }),
+    );
+
+    // GET /erc1155/passes/:format/:token: resolve one account's acquisition
+    // URL, behind the fresh balance read.
+    app.get(
+      "/erc1155/passes/:format/:token",
+      wrap(async (req, res) => {
+        const outcome = await resolveAccountPass(binding, String(req.params.format), String(req.params.token));
+        refuse(res, outcome.status, outcome.body);
+      }),
+    );
+  }
+
   return app;
 }
 
@@ -592,9 +682,21 @@ interface GateFail {
 ///  GET while still carrying a full challenge. The `X-` prefixed names that
 ///  earlier drafts used are still accepted (the spec says a Pass Issuer MAY);
 ///  see readProofHeaders for how the two forms combine.
-async function checkGatedProof(proof: ProofHeaders, tokenId: string, deps: AppDeps, action: string): Promise<GateOk | GateFail> {
+///
+///  With `erc1155Entitled`, the proof is for an id of the ERC-1155 binding:
+///  the token is named under the `erc1155` namespace of that binding's
+///  Contract, and the given entitlement (a balance) takes the place of the
+///  `ownerOf` read.
+async function checkGatedProof(
+  proof: ProofHeaders,
+  tokenId: string,
+  deps: AppDeps,
+  action: string,
+  erc1155Entitled?: (account: Address) => Promise<boolean>,
+): Promise<GateOk | GateFail> {
   const query = action === deps.config.acquireAction ? "" : `?action=${action}`;
-  const challenge = `${deps.config.baseUrl}/manifest/${tokenId}/challenge${query}`;
+  const base = erc1155Entitled ? `${deps.config.baseUrl}/erc1155` : deps.config.baseUrl;
+  const challenge = `${base}/manifest/${tokenId}/challenge${query}`;
   if (proof.kind === "missing") {
     // Gated acquisition: point the client at the challenge endpoint for this token.
     return { ok: false, status: 401, error: "proof_required", challenge };
@@ -618,11 +720,12 @@ async function checkGatedProof(proof: ProofHeaders, tokenId: string, deps: AppDe
 
   const target: AuthorizeTarget = {
     chainId: deps.config.chainId,
-    contract: deps.config.contract,
+    contract: erc1155Entitled && deps.erc1155 ? deps.erc1155.contract : deps.config.contract,
     tokenId,
     action,
+    namespace: erc1155Entitled ? "erc1155" : "erc721",
   };
-  const result = await authorize({ message, signature, target }, deps);
+  const result = await authorize({ message, signature, target, entitled: erc1155Entitled }, deps);
   if (!result.ok) {
     const status = statusFor(result.error);
     return status === 401
