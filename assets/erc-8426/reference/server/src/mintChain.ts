@@ -83,6 +83,9 @@ export interface MintChain {
   ///  cancellation offers at least 110% of each (what a node asks of a
   ///  replacement), and never more than the fee ceiling. Sends nothing.
   signCancel(txNonce: bigint, attempt: number, floor?: Fees): Promise<SignedTransaction>;
+  /// The outcome at this transaction nonce is decided: nothing kept for it
+  ///  (the fees signed there) is needed any more. Optional.
+  settled?(txNonce: bigint): void;
   /// Hand the signed bytes to the node. Sending bytes the node already has is
   ///  harmless. Throws `SendRefused` when the node definitely did not take
   ///  them, `SendAnswered` when it answered that it holds or has mined
@@ -159,6 +162,12 @@ const ANSWERED = /nonce too low|transaction underpriced|already known|known tran
 export function sendWasAnswered(error: unknown): boolean {
   return error instanceof SendAnswered || ANSWERED.test(nodeSaid(error));
 }
+
+/// Most transaction nonces whose signed fees the production mint chain keeps
+///  in process. The record carries the same fees, so dropping the oldest
+///  (a nonce whose decision this process never heard of, after a restart for
+///  example) loses nothing a cancellation needs.
+export const MAX_FEE_NONCES_HELD = 1024;
 
 /// Most cancellations ever signed for one transaction nonce (config.ts).
 export { MAX_CANCELLATIONS };
@@ -254,10 +263,11 @@ export function publicClientMintChain(
   chainId: number,
   feeCeiling: bigint = parseGwei(String(defaultConfig().mintFeeCeilingGwei)),
   logRangeBlocks = 1_000n,
-): MintChain {
+): MintChain & { feesHeld(): number } {
   // The highest fee and tip this process has signed at each transaction
   // nonce. The record carries the same (`floor`), which is what counts after
-  // a restart.
+  // a restart. An entry goes once its nonce is decided (`settled`), and the
+  // map never holds more than MAX_FEE_NONCES_HELD nonces.
   const signedAt = new Map<bigint, Fees>();
   const lower = (a: bigint, b: bigint) => (a < b ? a : b);
   const higher = (a: bigint, b: bigint) => (a > b ? a : b);
@@ -289,11 +299,27 @@ export function publicClientMintChain(
     const fees = { maxFeePerGas, maxPriorityFeePerGas };
     const held = signedAt.get(tx.nonce);
     signedAt.set(tx.nonce, held ? { maxFeePerGas: higher(held.maxFeePerGas, maxFeePerGas), maxPriorityFeePerGas: higher(held.maxPriorityFeePerGas, maxPriorityFeePerGas) } : fees);
+    while (signedAt.size > MAX_FEE_NONCES_HELD) {
+      let oldest = tx.nonce;
+      for (const nonce of signedAt.keys()) {
+        oldest = nonce < oldest ? nonce : oldest;
+      }
+      signedAt.delete(oldest);
+    }
     return { hash: keccak256(raw), raw, fees };
   };
 
   return {
     minter: account.address,
+
+    settled(txNonce) {
+      signedAt.delete(txNonce);
+    },
+
+    /// How many nonces' fees are kept in process (for the tests).
+    feesHeld() {
+      return signedAt.size;
+    },
 
     head() {
       return client.getBlockNumber({ cacheTime: 0 });

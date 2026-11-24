@@ -656,9 +656,11 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
           ? { state: "minted", tokenId: said.tokenIds[0], mintBlock: said.block, decidedAtMs: nowMs }
           : { state: "minted_several", tokenIds: said.tokenIds, mintBlock: said.block, decidedAtMs: nowMs },
       );
+      deps.mintChain.settled?.(record.txNonce!);
       return { delayed: false };
     case "not_minted":
       await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" });
+      deps.mintChain.settled?.(record.txNonce!);
       return { delayed: false };
     case "not_deep_yet":
       return { delayed: late };

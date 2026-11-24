@@ -92,6 +92,8 @@ export class FakeMintChain implements MintChain, ChainReader {
   ///  asked to outbid.
   feesOffered: Fees = { maxFeePerGas: 25_000_000_000n, maxPriorityFeePerGas: 2_000_000_000n };
   cancelFloors: Array<Fees | undefined> = [];
+  /// Every transaction nonce the server said is decided.
+  settledNonces: bigint[] = [];
 
   // blocks[0] is the empty genesis block; blocks[n] holds block n.
   private blocks: FakeTx[][] = [[]];
@@ -131,6 +133,10 @@ export class FakeMintChain implements MintChain, ChainReader {
   async signCancel(txNonce: bigint, attempt: number, floor?: Fees): Promise<SignedTransaction> {
     this.cancelFloors.push(floor);
     return this.sign({ from: this.minter, nonce: txNonce, kind: "cancel", gas: 21_000n, attempt });
+  }
+
+  settled(txNonce: bigint): void {
+    this.settledNonces.push(txNonce);
   }
 
   async send(raw: Hex): Promise<void> {

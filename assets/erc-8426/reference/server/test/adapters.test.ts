@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { createPublicClient, custom, getAddress, http, HttpRequestError, parseGwei, parseTransaction, TimeoutError, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
-import { MAX_CANCELLATIONS, publicClientMintChain, SendAnswered, SendRefused } from "../src/mintChain.js";
+import { MAX_CANCELLATIONS, MAX_FEE_NONCES_HELD, publicClientMintChain, SendAnswered, SendRefused } from "../src/mintChain.js";
 import { publicClientChainReader } from "../src/chainReader.js";
 import { publicClientSignatureVerifier, VerifierUnavailable } from "../src/verifiers.js";
 
@@ -180,6 +180,24 @@ describe("the production mint chain: a later transaction at a nonce outbids what
     node.base = parseGwei("1");
     const next = fees(await chain.signCancel(0n, 1));
     expect(atLeastTenPercentOver(next.maxFeePerGas, cancel.maxFeePerGas)).toBe(true);
+  });
+
+  it("keeps the fees it signed at a nonce only until that nonce is decided, and never more than a bounded number of nonces", async () => {
+    const chain = publicClientMintChain(clientWithBaseFee({ base: parseGwei("2") }), minter, CONTRACT, 1, parseGwei("200"));
+    await chain.signMint(holder.address, 0n, 100_000n);
+    await chain.signCancel(0n, 0);
+    await chain.signMint(holder.address, 1n, 100_000n);
+    expect(chain.feesHeld()).toBe(2);
+    chain.settled!(0n);
+    expect(chain.feesHeld()).toBe(1);
+    chain.settled!(1n);
+    expect(chain.feesHeld()).toBe(0);
+    // Nonces never reported decided (a restart lost them) are bounded too:
+    // the oldest are dropped first, and the record still carries their fees.
+    for (let nonce = 0n; nonce < BigInt(MAX_FEE_NONCES_HELD) + 50n; nonce += 1n) {
+      await chain.signMint(holder.address, nonce, 100_000n);
+    }
+    expect(chain.feesHeld()).toBe(MAX_FEE_NONCES_HELD);
   });
 
   it("takes the floor from what the record says was signed, so a restarted server still outbids, and never goes over the ceiling", async () => {
