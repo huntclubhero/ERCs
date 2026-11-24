@@ -3,7 +3,7 @@ import { isAddressEqual, type Address, type Hex } from "viem";
 import type { ServerConfig } from "./config.js";
 import type { NonceStore } from "./nonceStore.js";
 import type { SignatureVerifier } from "./verifiers.js";
-import type { ChainReader } from "./chainReader.js";
+import { readOwner, type ChainReader } from "./chainReader.js";
 import { assetId, actionUrn, normalizeTokenId, type AssetNamespace } from "./caip.js";
 import { parseSiweMessage } from "./siwe.js";
 
@@ -51,13 +51,20 @@ export interface AuthorizeDeps {
   nonces: NonceStore;
   verifier: SignatureVerifier;
   chain: ChainReader;
+  /// Present when this server serves the mint endpoint of First issuance at
+  ///  mint. Only then is `mint` the name of that action; without it the name
+  ///  is an issuer's to use like any other.
+  mint?: object;
   /// Injectable clock (epoch milliseconds) so tests can advance time.
   now?: () => number;
 }
 
+/// `block` is the block the fresh read was taken at, where the reader names
+///  one. A `not_owner` refusal carries the claimed account and that block
+///  too, so the caller can act on the loss the read observed.
 export type AuthorizeResult =
-  | { ok: true; account: Address }
-  | { ok: false; error: AuthError };
+  | { ok: true; account: Address; block?: bigint }
+  | { ok: false; error: AuthError; account?: Address; block?: bigint };
 
 /// Map each rejection reason to an HTTP status: malformed or mis-scoped input
 ///  is a 400, a failed possession or freshness check is 401, a valid proof
@@ -113,12 +120,13 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
     return { ok: false, error: "domain_mismatch" };
   }
 
-  //    A proof for the mint action is never matched to a token, whatever
-  //    token the request names: "every endpoint that serves a token, the
-  //    manifest endpoint and every action endpoint, MUST refuse it, as
-  //    `binding_mismatch`" (First issuance at mint). It is refused here, before
-  //    the nonce store, so the refusal is the listed one.
-  if (resources[1] === actionUrn(config.mintAction)) {
+  //    Where this server serves a mint endpoint, a proof for the mint action
+  //    names an action no token endpoint serves, and is never matched to a
+  //    token, whatever token the request names: "every endpoint that serves a
+  //    token, the manifest endpoint and every action endpoint, MUST refuse it,
+  //    as `binding_mismatch`" (First issuance at mint). It is refused here,
+  //    before the nonce store, so the refusal is the listed one.
+  if (deps.mint && resources[1] === actionUrn(config.mintAction)) {
     return { ok: false, error: "binding_mismatch" };
   }
 
@@ -185,15 +193,15 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
       return { ok: false, error: "read_failed" };
     }
   }
-  let owner: Address | null;
+  let read: { owner: Address | null; block?: bigint };
   try {
-    owner = await deps.chain.ownerOf(target.contract, target.tokenId);
+    read = await readOwner(deps.chain, target.contract, target.tokenId);
   } catch {
     return { ok: false, error: "read_failed" };
   }
-  if (owner === null || !isAddressEqual(owner, parsed.address)) {
-    return { ok: false, error: "not_owner" };
+  if (read.owner === null || !isAddressEqual(read.owner, parsed.address)) {
+    return { ok: false, error: "not_owner", account: parsed.address, block: read.block };
   }
 
-  return { ok: true, account: parsed.address };
+  return { ok: true, account: parsed.address, block: read.block };
 }

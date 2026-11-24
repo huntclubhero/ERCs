@@ -18,9 +18,9 @@ import { normalizeTokenId } from "./caip.js";
 ///   - An account loses entitlement when its balance of the id falls below
 ///     the minimum. That is the trigger, and a transfer may or may not cause
 ///     it: selling one of three at a minimum of one retires nothing.
-///   - A pass is dated with the block at which its account was read as
-///     entitled. A loss is acted on only when it is read at a block at or
-///     after that date. A node that lags answers from the past, and gives the
+///   - A pass is dated with the newest block at which its account was read
+///     as entitled, by any request. A loss is acted on only when it is read
+///     at a block at or after that date. A node that lags answers from the past, and gives the
 ///     same answer however often it is asked; what it cannot do is answer for
 ///     a block it has not reached.
 ///
@@ -56,6 +56,11 @@ export interface AccountPassStore {
   /// The block the pair's pass is dated with, or undefined when the account
   ///  is not in the issued set.
   issuedAt(tokenId: string, account: Address): bigint | undefined;
+  /// A later read found the account still entitled: the pass's date moves
+  ///  forward to that read's block. Every such read does this, a download as
+  ///  well as a claim, so the date is always the newest block at which the
+  ///  account was found entitled.
+  foundEntitled(tokenId: string, account: Address, block: bigint): void;
   /// Act on a loss of entitlement read at `block`. The pair's URLs are
   ///  retired and the account leaves the issued set only when `block` is at
   ///  or after the block its pass is dated with; an older read changes
@@ -115,6 +120,13 @@ export function createAccountPassStore(config: ServerConfig, now: () => number =
       return passes.get(key(tokenId, account))?.issuedAtBlock;
     },
 
+    foundEntitled(tokenId, account, block) {
+      const pass = passes.get(key(tokenId, account));
+      if (pass && block > pass.issuedAtBlock) {
+        pass.issuedAtBlock = block;
+      }
+    },
+
     lost(tokenId, account, block) {
       const pair = key(tokenId, account);
       const pass = passes.get(pair);
@@ -169,6 +181,7 @@ export async function resolveAccountPass(binding: Erc1155Binding, format: string
     return { status: 503, body: { error: "read_failed" } };
   }
   if (holding.entitled) {
+    binding.passes.foundEntitled(found.tokenId, found.account, holding.block);
     return { status: 200, body: { stub: true, format: found.format, tokenId: found.tokenId, account: found.account } };
   }
   // Below the minimum. If the read is at or after the block the pass is dated
@@ -190,7 +203,9 @@ export async function checkHoldings(binding: Erc1155Binding): Promise<void> {
   for (const { tokenId, account } of binding.passes.issued()) {
     try {
       const holding = await readHolding(binding, tokenId, account);
-      if (!holding.entitled) {
+      if (holding.entitled) {
+        binding.passes.foundEntitled(tokenId, account, holding.block);
+      } else {
         binding.passes.lost(tokenId, account, holding.block);
       }
     } catch {

@@ -27,9 +27,15 @@ import { getAddress, type Address, type Hex } from "viem";
 ///     in the line is the larger of what the chain says is consumed and one
 ///     past the highest place a record holds, computed inside `commit`.
 ///
-///  This is a reference simplification: one process, two maps. A production
-///  Pass Issuer keeps the same shape in a shared store whose conditional
-///  writes make each of the three hold across instances.
+///  This is a reference simplification: one process, two maps, and nothing
+///  survives a restart. A production Pass Issuer keeps the same shape in a
+///  shared store that provides three things. Conditional writes, so each of
+///  the three properties holds across instances. Durable acknowledged writes:
+///  a record the store said it wrote is there after a crash, or a mint in
+///  flight is forgotten and its place in the line taken again. And reads that
+///  do not race the commit: a request that reads "no record" and then finds
+///  the nonce spent has only been overtaken by its own repeat, which is why
+///  mint.ts reads the record again before it refuses.
 
 /// What the mint challenge endpoint stores with a nonce it issues.
 export interface IssuedMintChallenge {
@@ -78,6 +84,9 @@ export interface MintRecord {
   txNonce?: bigint;
   /// The gas limit the mint is signed with.
   gas?: bigint;
+  /// The newest block when the place was taken: the transaction nonce was
+  ///  not yet consumed at it, so whatever consumes it does so in a later one.
+  sinceBlock?: bigint;
   /// Everything sent at `txNonce`, each recorded before it is sent.
   sent: SentTransaction[];
   /// When a node first took something sent at `txNonce`, or may have. The
@@ -91,12 +100,9 @@ export interface MintRecord {
   /// When the outcome was decided as minted. The repeat window runs from
   ///  here.
   decidedAtMs?: number;
-  /// What the first answer that carried the manifest carried: one of its
-  ///  acquisition URLs, and how many times passes had been issued for the
-  ///  token by then. A repeat receives the manifest again only while both
-  ///  are unchanged.
+  /// An acquisition URL the first answer that carried the manifest carried.
+  ///  A repeat receives the manifest again only while it is still current.
   manifestUrl?: string;
-  manifestIssuance?: number;
 }
 
 export interface CommitInput {
@@ -113,12 +119,19 @@ export interface CommitInput {
   refused?: "not_eligible" | "not_minted";
   minter: Address;
   gas: bigint;
-  /// The minter's transaction count as the chain reports it now.
+  /// The minter's transaction count as the chain reports it now, and the
+  ///  block it was read at.
   chainNonce: bigint;
+  sinceBlock: bigint;
 }
 
 export interface MintStore {
-  issue(nonce: string, challenge: IssuedMintChallenge): Promise<void>;
+  /// Store a challenge. Challenges are issued to anyone who asks, so every
+  ///  write also drops the ones that have expired: the store holds no more
+  ///  than were issued within one nonce lifetime.
+  issue(nonce: string, challenge: IssuedMintChallenge, nowMs: number): Promise<void>;
+  /// How many challenges the store holds.
+  issued(): Promise<number>;
   /// The challenge issued under this nonce, while the nonce has neither
   ///  expired nor been spent by `commit`. Looking does not spend it.
   challenge(nonce: string, nowMs: number): Promise<IssuedMintChallenge | undefined>;
@@ -152,8 +165,17 @@ export function createMintStore(): MintStore {
   const all = () => [...records.values()];
 
   return {
-    async issue(nonce, challenge) {
+    async issue(nonce, challenge, nowMs) {
+      for (const [issued, { expiresAtMs }] of challenges) {
+        if (nowMs >= expiresAtMs) {
+          challenges.delete(issued);
+        }
+      }
       challenges.set(nonce, { ...challenge, account: getAddress(challenge.account) });
+    },
+
+    async issued() {
+      return challenges.size;
     },
 
     async challenge(nonce, nowMs) {
@@ -196,15 +218,17 @@ export function createMintStore(): MintStore {
         // nonce consumed by anything this store never saw is never reused;
         // places held by records come on top, so two mints in flight never
         // share one.
+        const minter = getAddress(input.minter);
         let txNonce = input.chainNonce;
         for (const r of all()) {
-          if (r.txNonce !== undefined && r.txNonce >= txNonce) {
+          if (r.minter === minter && r.txNonce !== undefined && r.txNonce >= txNonce) {
             txNonce = r.txNonce + 1n;
           }
         }
-        record.minter = getAddress(input.minter);
+        record.minter = minter;
         record.txNonce = txNonce;
         record.gas = input.gas;
+        record.sinceBlock = input.sinceBlock;
       }
       records.set(input.nonce, record);
       challenges.delete(input.nonce);

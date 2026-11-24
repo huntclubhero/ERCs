@@ -1,10 +1,4 @@
-import {
-  ContractFunctionExecutionError,
-  ContractFunctionRevertedError,
-  getAddress,
-  type Address,
-  type PublicClient,
-} from "viem";
+import { getAddress, type Address, type PublicClient } from "viem";
 
 /// Reads current on-chain ownership.
 ///
@@ -24,6 +18,46 @@ export interface ChainReader {
   ///  read "at a block no older than the block that holds the mint"). A node
   ///  that cannot answer for that block throws.
   ownerOf(contract: Address, tokenId: string, block?: bigint): Promise<Address | null>;
+  /// The newest block the node has; never a `safe` or `finalized` block. A
+  ///  reader that offers it lets a pass be dated with the block of the read
+  ///  that admitted its account, and lets a later read say whether it is
+  ///  older than that (see `readOwner`). A reader without it still gives the
+  ///  fresh read; it only cannot date it.
+  head?(): Promise<bigint>;
+}
+
+/// The fresh ownership read, dated where the reader can date it: the head is
+///  named, the owner is read at it, and the one answer says both who owns the
+///  token and how new that answer is. Throws when the read could not be taken.
+export async function readOwner(chain: ChainReader, contract: Address, tokenId: string): Promise<{ owner: Address | null; block?: bigint }> {
+  if (!chain.head) {
+    return { owner: await chain.ownerOf(contract, tokenId) };
+  }
+  const block = await chain.head();
+  return { owner: await chain.ownerOf(contract, tokenId, block), block };
+}
+
+/// Whether an error from a viem call says that the node executed the call and
+///  the Contract reverted. That is an answer. Everything else a node or a
+///  transport can say (an internal error, a timeout, a rate limit, a block it
+///  does not have, no answer at all) is a read that could not be taken, and
+///  must never be read as one.
+///
+///  It goes by what nodes say, not by the class viem wraps it in: viem files
+///  every JSON-RPC error -32603 under its "contract reverted" class, and a
+///  provider's "Internal error" or "upstream request timeout" arrives as
+///  -32603. A revert is error code 3, or a message that says so.
+export function isRevert(error: unknown): boolean {
+  for (let e: unknown = error; e instanceof Error; e = e.cause) {
+    if ((e as { code?: unknown }).code === 3) {
+      return true;
+    }
+    // The node's own words: the innermost message.
+    if (!(e.cause instanceof Error) && /revert/i.test(e.message)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Reads the newest block and an ERC-1155 balance at a named block.
@@ -61,6 +95,10 @@ const OWNER_OF_ABI = [
 ///  block by default; the RPC endpoint behind the client is the operator's.
 export function publicClientChainReader(client: PublicClient): ChainReader {
   return {
+    head() {
+      return client.getBlockNumber({ cacheTime: 0 });
+    },
+
     async ownerOf(contract, tokenId, block) {
       try {
         const owner = await client.readContract({
@@ -76,7 +114,7 @@ export function publicClientChainReader(client: PublicClient): ChainReader {
         // an answer (no owner), not a failed read. Anything else (transport,
         // timeout, a node that could not serve the call) is rethrown so the
         // verifier refuses as retryable rather than as "not the owner".
-        if (error instanceof ContractFunctionExecutionError && error.cause instanceof ContractFunctionRevertedError) {
+        if (isRevert(error)) {
           return null;
         }
         throw error;

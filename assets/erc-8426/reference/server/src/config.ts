@@ -89,26 +89,42 @@ export interface ServerConfig {
   ///  pending, and no token id or manifest is released.
   mintDepthBlocks: number;
 
+  /// The most gas this server signs a mint for, headroom included. A mint
+  ///  whose estimate asks for more is declined before anything is sent: a
+  ///  recipient that runs code when it receives a token must not set what
+  ///  the issuer pays.
+  mintGasCeiling: number;
+
   /// The documented time after which pending is ended: a mint that has not
   ///  been mined this long after a node first took it has its transaction
   ///  nonce used up by a cancellation, sent again at a higher fee each time
   ///  this many seconds pass. Pending then ends once the cancellation (or the
   ///  mint, whichever the chain takes) is `mintDepthBlocks` deep.
   ///
-  ///  The time holds on three conditions. The minter can pay: a send the
-  ///  node refuses is not sent, and no time is counted until one is taken.
-  ///  Something advances the line: a request, or the timer in server.ts. And
-  ///  the chain includes a cancellation at one of the fees offered (six, each
-  ///  above the last).
-  ///  Where they do not hold, the mint stays pending, and counted, until an
-  ///  operator uses the transaction nonce up by hand.
+  ///  The time holds while all of these do, and the pending answer carries
+  ///  `delayed: true` while one of them does not:
+  ///   - the minter can pay (a send the node refuses is not sent, and no time
+  ///     is counted until one is taken);
+  ///   - a node answers reads (an error is never read as an answer);
+  ///   - the store takes writes;
+  ///   - something advances the line: a request, or the timer in server.ts;
+  ///   - the chain includes a cancellation at one of the fees offered (six,
+  ///     each above the last).
+  ///  A mint whose transaction nonce was consumed by a transaction this
+  ///  server did not record ends without an operator: once that is
+  ///  `mintDepthBlocks` deep, the Contract's logs over the blocks in which it
+  ///  was consumed decide (no mint to the account: not minted). What an
+  ///  operator does where a condition does not hold is restore it: fund the
+  ///  minter, or send a transaction at the stuck nonce by hand.
   mintCancelAfterSeconds: number;
 
   /// The documented repeat window of a mint request, counted from when the
-  ///  mint's outcome was decided. Short, no longer than a Client needs to
-  ///  retry an answer it lost: a captured request, proof and pickup value
-  ///  together, is good for as long as the window is open. After it the
-  ///  answer is the token id with no manifest.
+  ///  mint's outcome was decided. The number trades two things. It is how
+  ///  long a holder who walked away (the outcome can be decided by the timer,
+  ///  with no holder watching) can still collect the pass with the one
+  ///  signature they gave; after it they are told the token id and sign an
+  ///  ordinary acquire challenge. It is also how long a captured whole
+  ///  request, proof and pickup value together, stays good.
   mintRepeatWindowSeconds: number;
 
   /// Whether a mint challenge request must carry the hash of the Client's
@@ -140,7 +156,8 @@ export function defaultConfig(overrides: Partial<ServerConfig> = {}): ServerConf
     mintsPerAccount: 1,
     mintDepthBlocks: 12,
     mintCancelAfterSeconds: 120,
-    mintRepeatWindowSeconds: 60,
+    mintGasCeiling: 500_000,
+    mintRepeatWindowSeconds: 600,
     mintRequirePickupHash: false,
   };
   // Apply only the overrides that are actually set, so an unset environment

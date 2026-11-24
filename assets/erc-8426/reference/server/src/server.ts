@@ -81,7 +81,7 @@ function main(): void {
   // cancelled, and its outcome is taken from the chain, on this timer.
   if (mint) {
     const mintDeps = { config, verifier, chain, passStore, mintChain: mint.chain, mintStore: mint.store, eligible: mint.eligible };
-    setInterval(() => void advanceLine(mintDeps), 15_000);
+    setInterval(() => void advanceLine(mintDeps).catch(() => undefined), 15_000);
   }
   // The holdings check: a fresh read over the accounts passes were issued to.
   if (erc1155) {

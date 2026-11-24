@@ -61,12 +61,30 @@ export interface PassStore {
   ///  by a proven account other than this one as that account's first claim,
   ///  which is what triggers rotation there.
   lastIssuedTo(tokenId: string): Address | undefined;
-  recordIssuance(tokenId: string, account: Address): void;
-  /// How many times an issuance was recorded for the token: every gated
-  ///  claim and every rotation on request counts one. The mint endpoint uses
-  ///  it to tell whether anything was issued for a token since its own first
-  ///  answer.
-  issuanceCount(tokenId: string): number;
+  /// Record that passes are issued to `account`, on a fresh read that found
+  ///  it entitled. `block` is the block of that read, where the reader names
+  ///  one: it dates the pass. `byMint` marks the one issuance that is made on
+  ///  a mint proof (First issuance at mint) and not on the account's own
+  ///  acquire or rotate proof.
+  recordIssuance(tokenId: string, account: Address, read?: { block?: bigint; byMint?: boolean }): void;
+  /// Whether passes for the token were ever issued or rotated on this
+  ///  account's own acquire or rotate proof. Once they were, a repeat of the
+  ///  account's mint request carries no manifest.
+  issuedOnProof(tokenId: string, account: Address): boolean;
+  /// A later read found the account the passes are issued to still entitled:
+  ///  the pass's date moves forward to that read's block.
+  foundEntitled(tokenId: string, account: Address, block: bigint): void;
+  /// Act on a loss of entitlement that the issuer's own fresh read found at
+  ///  `block`: "a read that finds an account in the set no longer entitled to
+  ///  the pass is an observation, unless ... the read reflects an earlier
+  ///  state of the chain than the one in which it last found that account
+  ///  entitled" (Gated acquisition). If the token's passes are issued to
+  ///  `account` and the read is at or after the block they are dated with,
+  ///  every URL and link of the token is retired and the account leaves the
+  ///  record: if it holds again, its next acquisition is a first claim with
+  ///  new URLs. A read older than the pass, or a pass that was never dated,
+  ///  changes nothing. Returns whether anything was retired.
+  retireOnLoss(tokenId: string, account: Address, block: bigint): boolean;
 }
 
 interface TokenPasses {
@@ -95,10 +113,10 @@ function newCapabilityToken(): string {
 ///  generation, signing, and delivery out; only discovery and rotation live
 ///  here.
 export function createPassStore(config: ServerConfig, now: () => number = Date.now): PassStore {
-  // The acquire, rotate and mint actions always take a signed proof; a
-  // capability link for any of them would let a bearer URL stand in where the
-  // standard requires a signature.
-  for (const reserved of [config.acquireAction, config.rotateAction, config.mintAction]) {
+  // The acquire and rotate actions always take a signed proof; a capability
+  // link for either would let a bearer URL stand in where the standard
+  // requires a signature.
+  for (const reserved of [config.acquireAction, config.rotateAction]) {
     if (config.capabilityActions.includes(reserved)) {
       throw new Error(`capabilityActions must not include the reserved action "${reserved}"`);
     }
@@ -113,8 +131,10 @@ export function createPassStore(config: ServerConfig, now: () => number = Date.n
   const actionBindings = new Map<string, ActionBinding>();
   // tokenId -> the account passes were last issued to (gated configuration).
   const issuedTo = new Map<string, Address>();
-  // tokenId -> how many issuances were recorded for it.
-  const issuances = new Map<string, number>();
+  // tokenId -> the block of the newest read that found that account entitled.
+  const datedAt = new Map<string, bigint>();
+  // "<tokenId>:<account>" for every issuance made on the account's own proof.
+  const onProof = new Set<string>();
 
   // Mint fresh capability tokens. `updatedAt` is the manifest's content
   // freshness timestamp and says nothing about acquisition URL validity, so a
@@ -203,14 +223,52 @@ export function createPassStore(config: ServerConfig, now: () => number = Date.n
       return issuedTo.get(normalizeTokenId(tokenId));
     },
 
-    recordIssuance(tokenId, account) {
+    recordIssuance(tokenId, account, read = {}) {
       const id = normalizeTokenId(tokenId);
       issuedTo.set(id, getAddress(account));
-      issuances.set(id, (issuances.get(id) ?? 0) + 1);
+      if (read.block === undefined) {
+        datedAt.delete(id);
+      } else {
+        datedAt.set(id, read.block);
+      }
+      if (!read.byMint) {
+        onProof.add(`${id}:${getAddress(account)}`);
+      }
     },
 
-    issuanceCount(tokenId) {
-      return issuances.get(normalizeTokenId(tokenId)) ?? 0;
+    issuedOnProof(tokenId, account) {
+      return onProof.has(`${normalizeTokenId(tokenId)}:${getAddress(account)}`);
+    },
+
+    foundEntitled(tokenId, account, block) {
+      const id = normalizeTokenId(tokenId);
+      const dated = datedAt.get(id);
+      if (issuedTo.get(id) === getAddress(account) && dated !== undefined && block > dated) {
+        datedAt.set(id, block);
+      }
+    },
+
+    retireOnLoss(tokenId, account, block) {
+      const id = normalizeTokenId(tokenId);
+      const dated = datedAt.get(id);
+      if (issuedTo.get(id) !== getAddress(account) || dated === undefined || block < dated) {
+        return false;
+      }
+      // The account held at the block the pass is dated with and does not
+      // hold at this later one: the loss happened. Nothing is minted in
+      // place of what is retired; the next claim does that.
+      const passes = passesByToken.get(id);
+      if (passes) {
+        bindings.delete(passes.apple);
+        bindings.delete(passes.google);
+        for (const token of Object.values(passes.actions)) {
+          actionBindings.delete(token);
+        }
+        passesByToken.delete(id);
+      }
+      issuedTo.delete(id);
+      datedAt.delete(id);
+      return true;
     },
   };
 }

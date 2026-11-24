@@ -54,10 +54,14 @@ contract ERC721WalletPass is ERC721, Ownable, IERC721WalletPass {
 
     /// @notice Mint the next token to `to`.
     /// @dev Minting is owner-gated purely to keep the demo self-contained.
+    ///  It uses `_mint`, not `_safeMint`: the companion server can be the
+    ///  minter (First issuance at mint), and `_safeMint` would run the
+    ///  recipient's `onERC721Received` inside the issuer's transaction, at the
+    ///  issuer's cost and with the power to revert it.
     function mint(address to) external onlyOwner returns (uint256 tokenId) {
         _nextTokenId += 1;
         tokenId = _nextTokenId;
-        _safeMint(to, tokenId);
+        _mint(to, tokenId);
     }
 
     /// @inheritdoc IERC721WalletPass

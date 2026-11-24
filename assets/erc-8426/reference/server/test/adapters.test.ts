@@ -1,0 +1,185 @@
+import { describe, it, expect } from "vitest";
+import { createPublicClient, custom, getAddress, http, HttpRequestError, TimeoutError, type PublicClient } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+
+import { publicClientMintChain, SendRefused } from "../src/mintChain.js";
+import { publicClientChainReader } from "../src/chainReader.js";
+import { publicClientSignatureVerifier, VerifierUnavailable } from "../src/verifiers.js";
+
+/// The production adapters, held to what the fakes promise. The rest of the
+///  suite runs against fakes that throw `SendRefused` and
+///  `VerifierUnavailable` themselves and answer null only for "no owner" or
+///  "the Contract would refuse". These tests put the viem adapters in front
+///  of a transport that answers the way nodes answer, and check that they
+///  classify the same way: an error from a node is never read as an answer.
+///
+///  With ANVIL_URL set to a local anvil node, the last group repeats the
+///  essentials against a real node; without it that group is skipped.
+const CONTRACT = getAddress("0x5F9B5a1cdED9d6B3f5E8a2C47B0e13d6A8F4c2e1");
+const minter = privateKeyToAccount(generatePrivateKey());
+const holder = privateKeyToAccount(generatePrivateKey());
+
+/// A JSON-RPC error object, as a node returns it.
+const rpcError = (code: number, message: string) => Object.assign(new Error(message), { code });
+
+/// A client whose node answers the bookkeeping calls and answers the named
+///  methods with the given failure (thrown) or value.
+function clientAnswering(answers: Record<string, unknown>): PublicClient {
+  return createPublicClient({
+    transport: custom(
+      {
+        async request({ method }: { method: string }) {
+          if (method in answers) {
+            const answer = answers[method];
+            if (answer instanceof Error) {
+              throw answer;
+            }
+            return answer;
+          }
+          switch (method) {
+            case "eth_chainId":
+              return "0x1";
+            case "eth_blockNumber":
+              return "0x64";
+            case "eth_getBlockByNumber":
+              return { number: "0x64", baseFeePerGas: "0x3b9aca00", timestamp: "0x1", hash: `0x${"11".repeat(32)}`, transactions: [] };
+            case "eth_maxPriorityFeePerGas":
+            case "eth_gasPrice":
+              return "0x3b9aca00";
+            case "eth_getTransactionCount":
+              return "0x0";
+            default:
+              throw rpcError(-32601, `unexpected ${method}`);
+          }
+        },
+      },
+      { retryCount: 0 },
+    ),
+  });
+}
+
+const thrown = async (run: () => Promise<unknown>): Promise<unknown> => {
+  try {
+    return { returned: await run() };
+  } catch (error) {
+    return error;
+  }
+};
+
+describe("the production mint chain: a send the node refused, in the words nodes use", () => {
+  const send = async (answer: unknown) => {
+    const chain = publicClientMintChain(clientAnswering({ eth_sendRawTransaction: answer }), minter, CONTRACT, 1);
+    const signed = await chain.signMint(holder.address, 0n, 100_000n);
+    return thrown(() => chain.send(signed.raw));
+  };
+
+  it("raises SendRefused for lack of funds, in geth's wording and in anvil's", async () => {
+    expect(await send(rpcError(-32000, "insufficient funds for gas * price + value: balance 0, tx cost 2000000000000000, overshot 2000000000000000"))).toBeInstanceOf(SendRefused);
+    expect(await send(rpcError(-32003, "Insufficient funds for gas * price + value"))).toBeInstanceOf(SendRefused);
+  });
+
+  it("raises SendRefused for a fee below the block's base fee and for a gas limit no block can hold", async () => {
+    expect(await send(rpcError(-32000, "max fee per gas less than block base fee: address 0x00, maxFeePerGas: 1, baseFee: 7"))).toBeInstanceOf(SendRefused);
+    expect(await send(rpcError(-32000, "exceeds block gas limit"))).toBeInstanceOf(SendRefused);
+  });
+
+  it("does not call a node error or a lost answer a refusal: it is not known whether a node took the transaction", async () => {
+    for (const unknown of [rpcError(-32603, "Internal error"), new HttpRequestError({ url: "http://node", details: "fetch failed" }), rpcError(-32000, "nonce too low")]) {
+      const outcome = await send(unknown);
+      expect(outcome).toBeInstanceOf(Error);
+      expect(outcome).not.toBeInstanceOf(SendRefused);
+    }
+  });
+
+  it("takes a node that already has the transaction as sent", async () => {
+    expect(await send(rpcError(-32000, "already known"))).toEqual({ returned: undefined });
+  });
+});
+
+describe("the production adapters: a node error is never read as an answer", () => {
+  const failures = [rpcError(-32603, "Internal error"), rpcError(-32603, "upstream request timeout"), rpcError(-32000, "header not found"), rpcError(-32005, "rate limit exceeded")];
+  const revert = Object.assign(rpcError(3, "execution reverted"), { data: "0x" });
+
+  it("throws from the gas estimate on a node error, and answers null only when the node says the Contract reverted", async () => {
+    for (const failure of failures) {
+      const chain = publicClientMintChain(clientAnswering({ eth_estimateGas: failure }), minter, CONTRACT, 1);
+      expect(await thrown(() => chain.estimateMintGas(holder.address))).toBeInstanceOf(Error);
+    }
+    for (const reverted of [revert, rpcError(-32000, "execution reverted: sold out")]) {
+      const chain = publicClientMintChain(clientAnswering({ eth_estimateGas: reverted }), minter, CONTRACT, 1);
+      expect(await chain.estimateMintGas(holder.address)).toBeNull();
+    }
+  });
+
+  it("throws from the ownership read on a node error, and answers null only when the node says ownerOf reverted", async () => {
+    for (const failure of failures) {
+      const reader = publicClientChainReader(clientAnswering({ eth_call: failure }));
+      expect(await thrown(() => reader.ownerOf(CONTRACT, "1", 100n))).toBeInstanceOf(Error);
+    }
+    expect(await publicClientChainReader(clientAnswering({ eth_call: revert })).ownerOf(CONTRACT, "1", 100n)).toBeNull();
+  });
+
+  it("throws from the receipt read on a node error, and answers null only when the node says there is no receipt", async () => {
+    const hash = `0x${"22".repeat(32)}` as const;
+    const failing = publicClientMintChain(clientAnswering({ eth_getTransactionReceipt: rpcError(-32603, "Internal error") }), minter, CONTRACT, 1);
+    expect(await thrown(() => failing.receipt(hash))).toBeInstanceOf(Error);
+    const none = publicClientMintChain(clientAnswering({ eth_getTransactionReceipt: null }), minter, CONTRACT, 1);
+    expect(await none.receipt(hash)).toBeNull();
+  });
+});
+
+describe("the production verifier: a check that could not be taken is not a signature that did not verify", () => {
+  const message = "hello";
+  const contractSignature = `0x${"ab".repeat(96)}` as const;
+  const verify = (answers: Record<string, unknown>, signature: `0x${string}` = contractSignature) =>
+    thrown(() => publicClientSignatureVerifier(clientAnswering(answers)).verify({ address: holder.address, message, signature }));
+
+  it("raises VerifierUnavailable when the validation call gets no answer, times out, or meets a node error", async () => {
+    for (const failure of [
+      new HttpRequestError({ url: "http://node", details: "fetch failed" }),
+      new TimeoutError({ body: {}, url: "http://node" }),
+      rpcError(-32603, "Internal error"),
+      rpcError(-32005, "rate limit exceeded"),
+    ]) {
+      expect(await verify({ eth_call: failure })).toBeInstanceOf(VerifierUnavailable);
+    }
+  });
+
+  it("answers false when the chain answered and the answer is no", async () => {
+    expect(await verify({ eth_call: "0x00" })).toEqual({ returned: false });
+    expect(await verify({ eth_call: Object.assign(rpcError(3, "execution reverted"), { data: "0x" }) })).toEqual({ returned: false });
+  });
+
+  it("answers true when the chain answered yes", async () => {
+    expect(await verify({ eth_call: "0x01" })).toEqual({ returned: true });
+  });
+
+  it("accepts a signature the account's own key produced without asking the chain", async () => {
+    const signature = await holder.signMessage({ message });
+    expect(await verify({ eth_call: rpcError(-32603, "Internal error") }, signature)).toEqual({ returned: true });
+  });
+});
+
+describe.skipIf(!process.env.ANVIL_URL)("the production adapters against a real anvil node (ANVIL_URL)", () => {
+  const client = () => createPublicClient({ transport: http(process.env.ANVIL_URL, { retryCount: 0 }) });
+
+  it("raises SendRefused for a mint sent from a minter with no funds", async () => {
+    const chain = publicClientMintChain(client(), minter, CONTRACT, await client().getChainId());
+    const signed = await chain.signMint(holder.address, 0n, 100_000n);
+    expect(await thrown(() => chain.send(signed.raw))).toBeInstanceOf(SendRefused);
+  });
+
+  it("answers null for the owner of a token that does not exist, and for a mint the Contract refuses (ANVIL_CONTRACT)", async () => {
+    const contract = getAddress(process.env.ANVIL_CONTRACT ?? CONTRACT);
+    expect(await publicClientChainReader(client()).ownerOf(contract, "999999")).toBeNull();
+    // The reference Contract mints for its owner only, and this minter is not it.
+    const chain = publicClientMintChain(client(), minter, contract, await client().getChainId());
+    expect(await chain.estimateMintGas(holder.address)).toBeNull();
+  });
+
+  it("answers false for a signature a deployed contract does not validate", async () => {
+    const contract = getAddress(process.env.ANVIL_CONTRACT ?? CONTRACT);
+    const verifier = publicClientSignatureVerifier(client());
+    expect(await verifier.verify({ address: contract, message: "hello", signature: `0x${"ab".repeat(65)}` })).toBe(false);
+  });
+});

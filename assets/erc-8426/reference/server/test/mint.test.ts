@@ -9,7 +9,7 @@ import { defaultConfig, type ServerConfig } from "../src/config.js";
 import { createNonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
-import { createMintStore } from "../src/mintStore.js";
+import { createMintStore, type MintStore } from "../src/mintStore.js";
 import { mintedTokenId } from "../src/mintChain.js";
 import { advanceLine, pickupHashOf, type MintDeps } from "../src/mint.js";
 import { buildMintChallengeMessage } from "../src/siwe.js";
@@ -27,7 +27,10 @@ interface Proof {
 
 /// The server with a fake chain behind both the mint chain and the ownership
 ///  reader, a mint store that can be made to fail, and the shared clock.
-function build(overrides: Partial<ServerConfig> = {}, options: { eligible?: MintDeps["eligible"]; verifier?: SignatureVerifier } = {}) {
+function build(
+  overrides: Partial<ServerConfig> = {},
+  options: { eligible?: MintDeps["eligible"]; verifier?: SignatureVerifier; slowStore?: (store: MintStore) => MintStore } = {},
+) {
   const config = defaultConfig({ manifestMode: "gated", mintDepthBlocks: DEPTH, ...overrides });
   const clock = createClock();
   const chain = new FakeMintChain(config.contract);
@@ -42,7 +45,7 @@ function build(overrides: Partial<ServerConfig> = {}, options: { eligible?: Mint
       verifier: appVerifier,
       chain,
       passStore,
-      mint: { chain, store, eligible: options.eligible },
+      mint: { chain, store: options.slowStore ? options.slowStore(store) : store, eligible: options.eligible },
       now: clock.now,
     });
   return { app: appWith(verifier), appWith, config, clock, chain, store, passStore, deps };
@@ -136,6 +139,28 @@ describe("the mint challenge (First issuance at mint)", () => {
     expect((await getChallenge(h, signer.address, newPickup())).status).toBe(200);
   });
 
+  it("sends nothing and advances nothing for a challenge request: it only reads", async () => {
+    const h = build();
+    const { signer } = await begin(h);
+    // The node forgot the mint. A verified request would hand it over again.
+    h.chain.dropPool();
+    const sends = h.chain.sends.length;
+    expect((await getChallenge(h, signer.address)).status).toBe(202);
+    expect(h.chain.sends).toHaveLength(sends);
+  });
+
+  it("keeps no more challenges than were issued within one nonce lifetime", async () => {
+    const store = createMintStore();
+    const account = newSigner().address;
+    for (let i = 0; i < 50; i += 1) {
+      await store.issue(`nonce-${i}`, { account, expiresAtMs: 1000 + i }, i);
+    }
+    // Written at a time when all fifty have expired: they are dropped on
+    // this write, not when somebody happens to look them up.
+    await store.issue("fresh", { account, expiresAtMs: 5000 }, 2000);
+    expect(await store.issued()).toBe(1);
+  });
+
   it("reserves nothing for an unverified request: challenges use up no eligibility and send nothing", async () => {
     const h = build();
     const signer = newSigner();
@@ -227,6 +252,9 @@ describe("a mint proof and an acquire proof never stand in for each other", () =
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("binding_mismatch");
     expect(h.chain.sends).toHaveLength(0);
+    // The thief's presentation spent nothing: the holder's own proof mints.
+    const own = issued.body.message as string;
+    expect((await present(h.app, { message: own, signature: await holder.signMessage({ message: own }) }, pickup)).status).toBe(202);
   });
 
   it("answers a signature check that could not be taken as read_failed, and leaves the proof good", async () => {
@@ -266,6 +294,73 @@ describe("a mint proof and an acquire proof never stand in for each other", () =
     expect(res.body.error).toBe("signature_invalid");
     expect(res.body.challenge).toBe("https://issuer.example/mint/challenge");
     expect(h.chain.sends).toHaveLength(0);
+    // The forged presentation spent nothing: the good proof mints.
+    expect((await present(h.app, proof, pickup)).status).toBe(202);
+  });
+
+  /// A mint challenge this server could have issued, except for what
+  ///  `change` changes, signed by the account it names, around a nonce the
+  ///  server really issued for that account.
+  async function crafted(h: H, change: Partial<Parameters<typeof buildMintChallengeMessage>[0]>) {
+    const signer = newSigner();
+    const pickup = newPickup();
+    const issued = await getChallenge(h, signer.address, pickup);
+    const message = buildMintChallengeMessage({
+      domain: h.config.domain,
+      uri: h.config.mintUri,
+      account: signer.address,
+      chainId: h.config.chainId,
+      contract: h.config.contract,
+      action: "mint",
+      nonce: issued.body.nonce,
+      issuedAt: new Date(h.clock.now()),
+      expirationTime: new Date(h.clock.now() + seconds(300)),
+      ...change,
+    });
+    return present(h.app, { message, signature: await signer.signMessage({ message }) }, pickup);
+  }
+
+  it("refuses a mint proof that names another verifier", async () => {
+    const h = build();
+    const res = await crafted(h, { domain: "other.example" });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("domain_mismatch");
+    expect(h.chain.sends).toHaveLength(0);
+  });
+
+  it("refuses a mint proof for a Contract or a chain other than the one the endpoint serves", async () => {
+    const h = build();
+    for (const change of [{ contract: newSigner().address }, { chainId: 5 }]) {
+      const res = await crafted(h, change);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("binding_mismatch");
+    }
+    expect(h.chain.sends).toHaveLength(0);
+  });
+
+  it("refuses a proof for this Contract whose action is not mint", async () => {
+    const h = build();
+    const res = await crafted(h, { action: "acquire" });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("binding_mismatch");
+    expect(h.chain.sends).toHaveLength(0);
+  });
+
+  it("refuses a mint challenge that has expired when it is first presented, and sends no mint", async () => {
+    const h = build();
+    const pickup = newPickup();
+    const proof = await signMint(h, newSigner(), pickup);
+    // Past the challenge's expiration, and the nonce is still known.
+    h.clock.advance(seconds(h.config.challengeTtlSeconds + 1));
+    const res = await present(h.app, proof, pickup);
+    expect(res.status).toBe(401);
+    expect(res.body.error).toBe("challenge_expired");
+    expect(h.chain.sends).toHaveLength(0);
+    expect(await h.store.all()).toHaveLength(0);
+  });
+
+  it("reserves the name mint for the mint endpoint where one is served: no capability link may carry it", () => {
+    expect(() => build({ capabilityActions: ["feed", "mint"] })).toThrow(/reserved/);
   });
 });
 
@@ -353,6 +448,28 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
     expect(res.status).toBe(200);
     expect(res.body.tokenIds).toEqual(["1"]);
     expect(typeof res.body.message).toBe("string");
+  });
+
+  it("says read_failed, and drops no token from the list, when the read of what the account still holds cannot be taken", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    expect((await again()).status).toBe(200);
+    h.chain.failReads(true);
+    const res = await getChallenge(h, signer.address);
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ error: "read_failed" });
+    expect(res.headers["retry-after"]).toBeDefined();
+  });
+
+  it("declines, before anything is sent, a mint that asks for more gas than the ceiling", async () => {
+    const h = build({ mintGasCeiling: 100_000 });
+    // The first mint in a block is estimated at 90,000; with half as much
+    // again that is 135,000, over this server's ceiling.
+    const { first } = await begin(h);
+    expect(first.status).toBe(409);
+    expect(first.body.error).toBe("not_minted");
+    expect(h.chain.sends).toHaveLength(0);
   });
 
   it("declines without sending anything when the Contract would refuse the mint", async () => {
@@ -546,7 +663,7 @@ describe("the chain decides the outcome", () => {
     h.store.throwUpdates = 1;
     const delayed = await again();
     expect(delayed.status).toBe(202);
-    expect(delayed.body).toEqual({ pending: true });
+    expect(delayed.body).toEqual({ pending: true, delayed: true });
     const answer = await again();
     expect(answer.status).toBe(200);
     expect(answer.body.tokenId).toBe("1");
@@ -562,7 +679,7 @@ describe("the chain decides the outcome", () => {
     h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 3));
     const unknown = await again();
     expect(unknown.status).toBe(202);
-    expect(unknown.body).toEqual({ pending: true });
+    expect(unknown.body).toEqual({ pending: true, delayed: true });
     // "No receipt" would have meant "not mined", and a cancellation by now.
     expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
     h.chain.failReceipts = false;
@@ -628,7 +745,7 @@ describe("the chain decides the outcome", () => {
     expect((await again()).body).toEqual({ pending: true });
     h.chain.lag = 0;
     h.chain.failReads(true);
-    expect((await again()).body).toEqual({ pending: true });
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
     h.chain.failReads(false);
     expect((await again()).status).toBe(200);
   });
@@ -711,23 +828,74 @@ describe("pending, and how it ends", () => {
     expect(answer.body.tokenId).toBe("1");
   });
 
-  it("keeps a mint pending, and never answers not_minted, while its transaction nonce was consumed by a transaction that is not on the record", async () => {
+  it("offers a higher fee with each later cancellation, and says delayed once every fee has been offered", async () => {
     const h = build();
-    // The record takes place 0, and the node refuses the mint for now.
-    h.chain.refuseSends = true;
-    const { signer, again } = await begin(h);
-    // The operator sends a transaction of their own from the minter: it
-    // consumes place 0, and nothing on the record says what it was.
-    h.chain.refuseSends = false;
-    h.chain.useMinterNonce(1);
-    for (let round = 0; round < 3; round += 1) {
-      h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
-      h.chain.mine(DEPTH + 1);
+    h.chain.holdMints = true;
+    h.chain.holdCancels = true;
+    const { again } = await begin(h);
+    for (let period = 1; period <= 6; period += 1) {
+      h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
       expect((await again()).body).toEqual({ pending: true });
     }
+    const cancels = h.chain.sends.filter((tx) => tx.kind === "cancel");
+    expect(cancels.map((tx) => tx.attempt)).toEqual([0, 1, 2, 3, 4, 5]);
+    // A seventh period: nothing higher is left to offer.
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
+  });
+
+  it("says delayed, with a longer Retry-After, while a documented condition for ending the mint does not hold", async () => {
+    const h = build();
+    const waiting = await begin(h);
+    expect(waiting.first.body).toEqual({ pending: true });
+    expect(waiting.first.headers["retry-after"]).toBe("5");
+    // The minter cannot pay.
+    h.chain.refuseSends = true;
+    const unpaid = await begin(h);
+    expect(unpaid.first.status).toBe(202);
+    expect(unpaid.first.body).toEqual({ pending: true, delayed: true });
+    expect(unpaid.first.headers["retry-after"]).toBe("60");
+    // A mint queued behind a delayed one is delayed with it.
+    h.chain.refuseSends = false;
+    h.chain.failReceipts = true;
+    expect((await unpaid.again()).body).toEqual({ pending: true, delayed: true });
+  });
+
+  it("stays pending, and says delayed, while the Contract's logs cannot be read for a transaction nonce consumed by a transaction not on the record", async () => {
+    const h = build();
+    h.chain.refuseSends = true;
+    const { again } = await begin(h);
+    h.chain.refuseSends = false;
+    h.chain.useMinterNonce(1);
+    h.chain.mine(DEPTH);
+    h.chain.failLogs = true;
+    for (let round = 0; round < 3; round += 1) {
+      h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
+      expect((await again()).body).toEqual({ pending: true, delayed: true });
+    }
+    // No error was read as "no mint", and nothing was sent at the used place.
     expect((await h.store.all())[0]?.state).toBe("open");
-    // Still counted: no second challenge is issued for the account.
-    expect((await getChallenge(h, signer.address)).status).toBe(202);
+    expect((await h.store.all())[0]?.sent.map((sent) => sent.kind)).toEqual(["mint"]);
+    h.chain.failLogs = false;
+    expect((await again()).body).toEqual({ error: "not_minted" });
+  });
+
+  it("takes a mint found in the Contract's logs as the outcome when the node serves no receipt of it", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    // The mint lands, and the node's receipt index does not have it.
+    h.chain.hideReceipts = true;
+    h.chain.mine();
+    expect((await again()).body).toEqual({ pending: true });
+    h.chain.mine(DEPTH);
+    await again();
+    expect((await h.store.all())[0]?.state).toBe("minted");
+    h.chain.hideReceipts = false;
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenId).toBe("1");
+    expect(h.chain.mintsSent()).toHaveLength(1);
   });
 
   it("ends a mint queued behind a stuck one: the bound on pending holds for every place in the line", async () => {
@@ -760,7 +928,7 @@ describe("pending, and how it ends", () => {
     h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 10));
     // Long past the documented time, the holder is still told pending, and
     // nothing has been cancelled, because nothing was ever on its way.
-    expect((await again()).body).toEqual({ pending: true });
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
     expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
     expect(h.chain.sends).toHaveLength(0);
     // The minter is funded again: the same mint goes out.
@@ -1020,5 +1188,139 @@ describe("a repeated mint request", () => {
     const apple = await request(h.app).get(`/passes/apple/${capabilityTokenFromUrl(answer.body.manifest.formats.apple)}`);
     expect(apple.status).toBe(200);
     expect(apple.body.tokenId).toBe("1");
+  });
+});
+
+describe("what an independent review found", () => {
+  it("a store write that fails at any point after the mint was sent only delays the answer: the next presentation gets the manifest", async () => {
+    // The updates of one mint, in order: the hash before the send, the time a
+    // node took it, the outcome, and what the first manifest answer carried.
+    for (const failing of [1, 2, 3, 4]) {
+      const h = build();
+      h.store.throwOnUpdate = failing;
+      const { again } = await begin(h);
+      let answer = await again();
+      for (let round = 0; round < 6 && answer.status !== 200; round += 1) {
+        expect(answer.status).toBe(202);
+        settle(h);
+        answer = await again();
+      }
+      expect([failing, answer.status, Object.keys(answer.body).sort()]).toEqual([failing, 200, ["manifest", "tokenId"]]);
+      expect(h.chain.mintsSent()).toHaveLength(1);
+    }
+  });
+
+  it("after a reorganization that reorders two mints, the mint answer issues the token's URLs to the minted account and retires the other account's", async () => {
+    const h = build();
+    const other = newSigner();
+    h.chain.mintFromElsewhere(other.address);
+    const { signer, again } = await begin(h);
+    h.chain.mine();
+    // Token 1 is the other account's for now, and it acquires its pass.
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${other.address}`);
+    const message = challenge.body.message as string;
+    const acquired = await withProof(request(h.app).get("/manifest/1"), message, await other.signMessage({ message }));
+    expect(acquired.status).toBe(200);
+    const othersUrl = new URL(acquired.body.formats.apple as string).pathname;
+    // The block is replaced: token 1 is now the minted account's.
+    h.chain.reorganize(1, (txs) => [...txs].reverse());
+    h.chain.mine(DEPTH);
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenId).toBe("1");
+    expect(answer.body.manifest.version).toBe(1);
+    expect(h.passStore.lastIssuedTo("1")).toBe(signer.address);
+    expect((await request(h.app).get(othersUrl)).status).toBe(404);
+  });
+
+  it("a holder whose first poll comes five minutes after the timer decided the mint gets the manifest with the first signature", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    await advanceLine(h.deps);
+    h.clock.advance(seconds(300));
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.manifest.version).toBe(1);
+  });
+
+  it("never refuses as nonce_invalid a repeat that arrives while the first presentation is in progress, behind a store that is correct and slow", async () => {
+    // Every operation of this store is atomic and true. One answer is slow:
+    // the first read of the record ("none yet") reaches its request only
+    // after another request's commit was written.
+    let gets = 0;
+    let committed: () => void = () => undefined;
+    const afterCommit = new Promise<void>((resolve) => (committed = resolve));
+    const h = build(
+      {},
+      {
+        slowStore: (inner) => ({
+          ...inner,
+          async get(nonce) {
+            gets += 1;
+            const answer = await inner.get(nonce);
+            if (gets === 1) {
+              await afterCommit;
+            }
+            return answer;
+          },
+          async commit(input) {
+            const record = await inner.commit(input);
+            committed();
+            return record;
+          },
+        }),
+      },
+    );
+    const pickup = newPickup();
+    const proof = await signMint(h, newSigner(), pickup);
+    const slow = present(h.app, proof, pickup).then((res) => res);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const [first, second] = await Promise.all([slow, present(h.app, proof, pickup)]);
+    expect([first.status, second.status]).toEqual([202, 202]);
+    expect(h.chain.mintsSent()).toHaveLength(1);
+  });
+
+  it("answers not_minted for a mint whose transaction nonce was consumed by a transaction not on the record, once that is deep enough and the Contract's logs show no mint to the account", async () => {
+    const h = build();
+    h.chain.refuseSends = true;
+    const { signer, again } = await begin(h);
+    h.chain.refuseSends = false;
+    // The operator uses place 0 by hand. Nothing on the record says so.
+    h.chain.useMinterNonce(1);
+    // Consumed, and not yet the stated depth deep: still pending.
+    expect((await again()).status).toBe(202);
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 3));
+    h.chain.mine(DEPTH);
+    const answer = await again();
+    expect(answer.status).toBe(409);
+    expect(answer.body).toEqual({ error: "not_minted" });
+    // No cancellation was signed for a place the chain had already consumed.
+    expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
+    expect((await getChallenge(h, signer.address)).status).toBe(200);
+  });
+
+  it("refuses to serve the mint endpoint outside the gated configuration", () => {
+    const config = defaultConfig({ manifestMode: "public" });
+    const chain = new FakeMintChain(config.contract);
+    const start = () =>
+      createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain, passStore: createPassStore(config), mint: { chain, store: createMintStore() } });
+    expect(start).toThrow(/gated/);
+  });
+
+  it("leaves an action named mint to the issuer when no mint endpoint is served", async () => {
+    const config = defaultConfig({ manifestMode: "gated", capabilityActions: ["mint"] });
+    const chain = new FakeMintChain(config.contract);
+    const owner = newSigner();
+    chain.mintFromElsewhere(owner.address);
+    chain.mine();
+    // No `mint` in the dependencies: the server is the one it always was.
+    const app = createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain, passStore: createPassStore(config) });
+    const target = { chainId: 1, contract: config.contract, tokenId: "1", action: "mint" };
+    const challenge = await request(app).post("/challenge").send({ account: owner.address, ...target });
+    const message = challenge.body.message as string;
+    const res = await request(app).post("/action").send({ message, signature: await owner.signMessage({ message }), ...target });
+    expect(res.status).toBe(200);
+    expect(res.body.executed).toBe(true);
   });
 });

@@ -1,0 +1,113 @@
+import { describe, it, expect } from "vitest";
+import request from "supertest";
+import type { PrivateKeyAccount } from "viem/accounts";
+
+import { defaultConfig } from "../src/config.js";
+import { createNonceStore } from "../src/nonceStore.js";
+import { eoaSignatureVerifier } from "../src/verifiers.js";
+import { createPassStore } from "../src/passStore.js";
+import { createApp } from "../src/app.js";
+import { createClock, newSigner, withProof } from "./helpers.js";
+import { FakeMintChain } from "./fakeMintChain.js";
+
+/// Losing entitlement on the ERC-721 path (Gated acquisition): "A Pass Issuer
+///  also observes such a loss by its own fresh read: a read that finds an
+///  account in the set no longer entitled to the pass is an observation,
+///  unless the Pass Issuer has reason to hold, or cannot exclude, that the
+///  read reflects an earlier state of the chain than the one in which it last
+///  found that account entitled."
+///
+///  The chain here is the fake of the mint suite, used only as a reader that
+///  names its head: it has blocks, so a pass can be dated and a node can lag.
+function build() {
+  const config = defaultConfig({ manifestMode: "gated" });
+  const clock = createClock();
+  const chain = new FakeMintChain(config.contract);
+  const passStore = createPassStore(config, clock.now);
+  const app = createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain, passStore, now: clock.now });
+  /// Mint the next token to `owner`, as the Contract's own minter would.
+  const mintTo = (owner: PrivateKeyAccount): void => {
+    chain.mintFromElsewhere(owner.address);
+    chain.mine();
+  };
+  return { app, config, chain, passStore, mintTo };
+}
+type H = ReturnType<typeof build>;
+
+/// The account's claim of token 1 through the gated manifest route.
+async function claim(h: H, account: PrivateKeyAccount) {
+  const challenge = await request(h.app).get(`/manifest/1/challenge?address=${account.address}`);
+  const message = challenge.body.message as string;
+  return withProof(request(h.app).get("/manifest/1"), message, await account.signMessage({ message }));
+}
+
+const feedLink = (h: H): string => new URL(h.passStore.actionLinks("1").feed ?? "").pathname;
+const path = (url: string): string => new URL(url).pathname;
+
+describe("losing entitlement, found by the issuer's own fresh read (ERC-721)", () => {
+  it("a link refused after a sale stays dead when the token comes back", async () => {
+    const h = build();
+    const seller = newSigner();
+    h.mintTo(seller);
+    const manifest = (await claim(h, seller)).body;
+    const link = feedLink(h);
+    expect((await request(h.app).post(link)).status).toBe(200);
+    // Sold. The buyer never claims; the seller's link is followed.
+    h.chain.transfer("1", newSigner().address);
+    const refused = await request(h.app).post(link);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toBe("not_owner");
+    // Bought back. Nobody did anything to the link, and it does not revive.
+    h.chain.transfer("1", seller.address);
+    expect((await request(h.app).post(link)).status).toBe(404);
+    expect((await request(h.app).get(path(manifest.formats.apple))).status).toBe(404);
+    // Holding again, the account's next acquisition is a first claim.
+    const again = await claim(h, seller);
+    expect(again.status).toBe(200);
+    expect(again.body.formats.apple).not.toBe(manifest.formats.apple);
+    expect((await request(h.app).post(feedLink(h))).status).toBe(200);
+  });
+
+  it("retires the account's links when its own proof finds it no longer the owner", async () => {
+    const h = build();
+    const seller = newSigner();
+    h.mintTo(seller);
+    await claim(h, seller);
+    const link = feedLink(h);
+    h.chain.transfer("1", newSigner().address);
+    expect((await claim(h, seller)).status).toBe(403);
+    h.chain.transfer("1", seller.address);
+    expect((await request(h.app).post(link)).status).toBe(404);
+  });
+
+  it("a lagging read retires nothing", async () => {
+    const h = build();
+    const owner = newSigner();
+    h.mintTo(owner);
+    await claim(h, owner);
+    const link = feedLink(h);
+    // A node one block behind: at its newest block the token did not exist.
+    h.chain.lag = 1;
+    const stale = await request(h.app).post(link);
+    expect(stale.status).toBe(403);
+    expect((await claim(h, owner)).status).toBe(403);
+    h.chain.lag = 0;
+    // The pass was dated after that block, so the read observed nothing.
+    expect((await request(h.app).post(link)).status).toBe(200);
+  });
+
+  it("leaves the buyer's pass untouched when the seller's proof is refused", async () => {
+    const h = build();
+    const seller = newSigner();
+    const buyer = newSigner();
+    h.mintTo(seller);
+    await claim(h, seller);
+    h.chain.transfer("1", buyer.address);
+    const bought = (await claim(h, buyer)).body;
+    const link = feedLink(h);
+    expect((await claim(h, seller)).status).toBe(403);
+    expect((await request(h.app).post(link)).status).toBe(200);
+    expect((await request(h.app).get(path(bought.formats.apple))).status).toBe(200);
+    expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+  });
+});

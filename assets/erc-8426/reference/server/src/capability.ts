@@ -1,7 +1,7 @@
 import { isAddressEqual, type Address } from "viem";
 
 import type { ServerConfig } from "./config.js";
-import type { ChainReader } from "./chainReader.js";
+import { readOwner, type ChainReader } from "./chainReader.js";
 import type { PassStore, ActionBinding } from "./passStore.js";
 
 /// One rejection reason per condition of "The capability configuration" that
@@ -84,8 +84,9 @@ export async function authorizeCapabilityAction(
   //    and the two failures are told apart as on the signed path: a read that
   //    could not be taken is retryable, never a verdict on ownership.
   let owner: Address | null;
+  let block: bigint | undefined;
   try {
-    owner = await deps.chain.ownerOf(deps.config.contract, binding.tokenId);
+    ({ owner, block } = await readOwner(deps.chain, deps.config.contract, binding.tokenId));
   } catch {
     return { ok: false, error: "read_failed" };
   }
@@ -98,7 +99,19 @@ export async function authorizeCapabilityAction(
   //    that is the residual the configuration accepts, and rotation on owner
   //    request is the holder's remedy.
   if (owner === null || binding.issuedTo === undefined || !isAddressEqual(owner, binding.issuedTo)) {
+    // The read is the observation. Where it is dated and not older than the
+    // pass, the account the link was issued to has lost entitlement, and its
+    // URLs and links are retired on this very request. Otherwise the link
+    // that was just refused would answer again if the token came back, with
+    // nobody having done anything: the holder stopped guarding the pass when
+    // the token left.
+    if (binding.issuedTo !== undefined && block !== undefined) {
+      deps.passStore.retireOnLoss(binding.tokenId, binding.issuedTo, block);
+    }
     return { ok: false, error: "not_owner" };
+  }
+  if (block !== undefined) {
+    deps.passStore.foundEntitled(binding.tokenId, owner, block);
   }
 
   return { ok: true, binding, owner };

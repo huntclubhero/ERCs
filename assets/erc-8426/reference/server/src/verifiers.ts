@@ -1,13 +1,17 @@
 import {
-  BaseError,
-  HttpRequestError,
-  TimeoutError,
+  encodeDeployData,
+  erc6492SignatureValidatorAbi,
+  erc6492SignatureValidatorByteCode,
+  hashMessage,
+  hexToBigInt,
   isAddressEqual,
   recoverMessageAddress,
   type Address,
   type Hex,
   type PublicClient,
 } from "viem";
+
+import { isRevert } from "./chainReader.js";
 
 /// Verifies that `signature` is a valid signature of `message` by `address`.
 ///
@@ -53,23 +57,45 @@ export function eoaSignatureVerifier(): SignatureVerifier {
   };
 }
 
-/// Production verifier: viem's `verifyMessage` resolves an EOA signature by
-///  recovery and, when that does not match, falls through to ERC-1271
-///  `isValidSignature` (and ERC-6492 for not-yet-deployed accounts). One call
-///  covers every account type the standard names, including the email-derived
-///  contract accounts it mentions.
+/// Production verifier, for every account type the standard names.
+///
+///  First the key: a signature the claimed account's own key produced is
+///  accepted by recovery, with no chain call. That covers an externally owned
+///  account, and one whose code is an EIP-7702 delegation.
+///
+///  Otherwise the chain is asked once, through the ERC-6492 validator run as
+///  a deployless `eth_call`: it validates per ERC-1271 for a deployed
+///  contract account and per ERC-6492 for a counterfactual one, and answers a
+///  single byte. That call is made here, and not through viem's
+///  `verifyMessage`, because `verifyMessage` answers false when the call gets
+///  no answer, and "the node did not answer" must not be told to a holder as
+///  "your signature is wrong": a chain that answered no is `false`, a call
+///  that reverted is `false`, and anything else is `VerifierUnavailable`.
 export function publicClientSignatureVerifier(client: PublicClient): SignatureVerifier {
   return {
     async verify({ address, message, signature }) {
       try {
-        return await client.verifyMessage({ address, message, signature });
-      } catch (error) {
-        // A request that never got an answer from the node is not a verdict.
-        if (error instanceof BaseError && error.walk((e) => e instanceof HttpRequestError || e instanceof TimeoutError)) {
-          throw new VerifierUnavailable("the signature check could not be taken");
+        if (isAddressEqual(await recoverMessageAddress({ message, signature }), address)) {
+          return true;
         }
-        throw error;
+      } catch {
+        // Not a signature a key produces; the chain decides.
       }
+      const data = encodeDeployData({
+        abi: erc6492SignatureValidatorAbi,
+        bytecode: erc6492SignatureValidatorByteCode,
+        args: [address, hashMessage(message), signature],
+      });
+      let answer: Hex | undefined;
+      try {
+        answer = (await client.call({ data })).data;
+      } catch (error) {
+        if (isRevert(error)) {
+          return false;
+        }
+        throw new VerifierUnavailable("the signature check could not be taken");
+      }
+      return answer !== undefined && hexToBigInt(answer) === 1n;
     },
   };
 }

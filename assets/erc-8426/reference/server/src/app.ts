@@ -8,7 +8,7 @@ import type { ChainReader } from "./chainReader.js";
 import type { PassStore, PassFormat } from "./passStore.js";
 import { buildChallengeMessage, generateSiweNonce } from "./siwe.js";
 import { normalizeTokenId, type AssetNamespace } from "./caip.js";
-import { authorize, statusFor, type AuthorizeTarget } from "./authorize.js";
+import { authorize, statusFor, type AuthorizeResult, type AuthorizeTarget } from "./authorize.js";
 import { authorizeCapabilityAction, capabilityStatusFor, resolveActionLink } from "./capability.js";
 import { executeAction } from "./actions.js";
 import { createRepeatStore, requestKey, type Outcome, type RepeatStore } from "./repeatStore.js";
@@ -71,6 +71,27 @@ async function entitlementTag(deps: AppDeps, tokenId: string): Promise<string> {
   }
 }
 
+/// Apply what a fresh ownership read observed to the token's passes, where
+///  the reader dated the read. A read that finds the account still the owner
+///  moves its pass's date forward. A read that finds it no longer the owner
+///  is the observation of a loss of entitlement (Gated acquisition), and
+///  retires the URLs and links issued to that account on this very request,
+///  unless the read is older than the pass (see `retireOnLoss`).
+///
+///  This is the only way this server learns of a loss: it takes no transfer
+///  events. A server that does must never let what it learns from a transfer
+///  retire URLs issued on a read at or after that transfer's block.
+function observe(passStore: PassStore, tokenId: string, result: AuthorizeResult): void {
+  if (result.account === undefined || result.block === undefined) {
+    return;
+  }
+  if (result.ok) {
+    passStore.foundEntitled(tokenId, result.account, result.block);
+  } else if (result.error === "not_owner") {
+    passStore.retireOnLoss(tokenId, result.account, result.block);
+  }
+}
+
 /// Build the reference server. Every collaborator is injected so a test can
 ///  supply an EOA-only verifier and a fake chain reader, and a deployment can
 ///  supply viem-backed ones, without touching the routes.
@@ -78,6 +99,18 @@ export function createApp(deps: AppDeps): Express {
   const { config, passStore } = deps;
   const now = deps.now ?? Date.now;
   const repeats = deps.repeats ?? createRepeatStore(config.repeatWindowSeconds * 1000, now);
+  if (deps.mint) {
+    // In the public configuration the manifest is served to anyone, so the
+    // depth a mint answer waits for and the pickup value that guards it
+    // would guard nothing: the URLs they hold back are one GET away.
+    if (config.manifestMode !== "gated") {
+      throw new Error('the mint endpoint is served only in the gated configuration: set manifestMode to "gated"');
+    }
+    // With a mint endpoint, `mint` names its action and nothing else.
+    if (config.capabilityActions.includes(config.mintAction)) {
+      throw new Error(`capabilityActions must not include the reserved action "${config.mintAction}"`);
+    }
+  }
   const app = express();
   // A proof body carries a short SIWE message and a signature; nothing larger
   // is legitimate, and authorize() caps the message again before parsing.
@@ -180,15 +213,16 @@ export function createApp(deps: AppDeps): Express {
       // it chose, while the ownership read only ever answers for the token
       // this server serves. The acquire action is reserved for gated manifest
       // resolution ("an acquire proof MUST NOT authorize any other action"),
-      // the rotate action for the rotation route, and the mint action for the
-      // mint endpoint, so all three are refused here before they could reach
-      // executeAction.
+      // and the rotate action for the rotation route, so both are refused
+      // here before they could reach executeAction. Where this server serves
+      // a mint endpoint the mint action is reserved for it in the same way;
+      // where it does not, `mint` is an action name like any other.
       if (
         target.chainId !== config.chainId ||
         getAddress(target.contract) !== getAddress(config.contract) ||
         target.action === config.acquireAction ||
         target.action === config.rotateAction ||
-        target.action === config.mintAction
+        (deps.mint !== undefined && target.action === config.mintAction)
       ) {
         res.status(400).json({ error: "invalid_request" });
         return;
@@ -217,6 +251,7 @@ export function createApp(deps: AppDeps): Express {
       );
       const outcome = await repeats.join(key, now(), async (): Promise<Outcome> => {
         const result = await authorize({ message, signature, target }, deps);
+        observe(passStore, target.tokenId, result);
         if (!result.ok) {
           return { status: statusFor(result.error), body: { error: result.error } };
         }
@@ -306,7 +341,7 @@ export function createApp(deps: AppDeps): Express {
         // set of issued-to accounts per token and retires only the URLs of
         // the account whose entitlement ended.
         const last = passStore.lastIssuedTo(tokenId);
-        passStore.recordIssuance(tokenId, gate.account);
+        passStore.recordIssuance(tokenId, gate.account, { block: gate.block });
         if (last === undefined || !isAddressEqual(last, gate.account)) {
           passStore.rotateOnTransfer(tokenId);
         }
@@ -377,7 +412,7 @@ export function createApp(deps: AppDeps): Express {
         // carries no acquisition URL: "a proof for any other action MUST NOT
         // resolve the manifest" (Gated acquisition), so the owner acquires the
         // new pass through the manifest route with an acquire proof.
-        passStore.recordIssuance(tokenId, gate.account);
+        passStore.recordIssuance(tokenId, gate.account, { block: gate.block });
         passStore.rotateOnOwnerRequest(tokenId);
         return { status: 200, body: { ok: true, rotated: true } };
       };
@@ -480,11 +515,12 @@ export function createApp(deps: AppDeps): Express {
     const mintChallengeUrl = `${config.baseUrl}/mint/challenge`;
     // Every answer of the two mint routes: never cached, a pending answer
     // (202) and a failed read (503) say when to come back, and a 401 points
-    // at the mint challenge endpoint.
+    // at the mint challenge endpoint. A pending answer that says `delayed`
+    // carries a `Retry-After` that reflects the longer wait.
     const answer = (res: Response, outcome: Outcome): void => {
       res.setHeader("Cache-Control", "no-store");
       if (outcome.status === 202) {
-        res.set("Retry-After", "5");
+        res.set("Retry-After", outcome.body.delayed === true ? "60" : "5");
       }
       refuse(res, outcome.status, outcome.status === 401 ? { ...outcome.body, challenge: mintChallengeUrl } : outcome.body);
     };
@@ -660,6 +696,8 @@ interface GateOk {
   /// The proven account, so the manifest handler can tell a first claim by a
   ///  new owner from a repeat claim by the account passes were last issued to.
   account: Address;
+  /// The block of the fresh read that admitted it, where the reader names one.
+  block?: bigint;
 }
 interface GateFail {
   ok: false;
@@ -726,13 +764,16 @@ async function checkGatedProof(
     namespace: erc1155Entitled ? "erc1155" : "erc721",
   };
   const result = await authorize({ message, signature, target, entitled: erc1155Entitled }, deps);
+  if (!erc1155Entitled) {
+    observe(deps.passStore, tokenId, result);
+  }
   if (!result.ok) {
     const status = statusFor(result.error);
     return status === 401
       ? { ok: false, status, error: result.error, challenge }
       : { ok: false, status, error: result.error };
   }
-  return { ok: true, account: result.account };
+  return { ok: true, account: result.account, block: result.block };
 }
 
 /// base64url without padding, or with the one or two `=` that complete the last group.

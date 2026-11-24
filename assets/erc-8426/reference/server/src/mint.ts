@@ -4,9 +4,9 @@ import { isAddressEqual, type Address, type Hex } from "viem";
 import type { ServerConfig } from "./config.js";
 import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
-import type { PassStore } from "./passStore.js";
+import type { PassManifest, PassStore } from "./passStore.js";
 import { mintedTokenId, SendRefused, type MintChain } from "./mintChain.js";
-import { countsAsMint, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
+import { countsAsMint, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
 import { buildMintChallengeMessage, generateSiweNonce, parseSiweMessage } from "./siwe.js";
@@ -23,12 +23,19 @@ import { requestKey, type Outcome } from "./repeatStore.js";
 ///   2. `mintRequest` verifies the proof, then commits: one atomic step in
 ///      the store spends the nonce, applies the eligibility limit and writes
 ///      the record of the mint (mintStore.ts).
-///   3. `advanceLine` carries every pending record forward: it signs, records
-///      the hash, and only then sends; it cancels a mint that will not land;
-///      and it takes the outcome from the chain once that outcome is
-///      `mintDepthBlocks` deep.
-///   4. The answer follows where the mint stands: pending (202), not minted
-///      (409), or, after a fresh ownership read, the token id and manifest.
+///   3. `advanceLine` carries every pending record forward. For each it first
+///      asks what the chain says (`chainSays`), and takes the outcome from the
+///      chain once that outcome is `mintDepthBlocks` deep. Only where the
+///      chain says nothing is mined does it send (`sendNext`): it signs,
+///      records the hash, and only then sends, and it cancels a mint that
+///      does not land.
+///   4. The answer follows where the mint stands (`standing`): pending (202),
+///      not minted (409), or, after a fresh ownership read, the token id and
+///      manifest (`answerMinted`).
+///
+///  One rule runs through all of it: an error is never an answer. A read
+///  that throws, from the chain or from the store, concludes nothing; after
+///  the commit it only ever delays the holder's answer.
 export interface MintDeps {
   config: ServerConfig;
   verifier: SignatureVerifier;
@@ -58,7 +65,8 @@ export interface MintDeps {
 const GAS_HEADROOM = { times: 3n, over: 2n };
 
 /// Most cancellations ever signed for one transaction nonce. Each offers a
-///  higher fee than the last; past this the newest one is sent again.
+///  higher fee than the last; past this the newest one is sent again, and
+///  the holder is told the mint is delayed.
 const MAX_CANCELLATIONS = 6;
 
 /// A pickup value is at least 22 characters of the base64url alphabet (128
@@ -77,7 +85,14 @@ async function checkSignature(deps: MintDeps, address: Address, message: string,
   }
 }
 
-const PENDING: Outcome = { status: 202, body: { pending: true } };
+/// The pending answer. `delayed` says that the documented conditions for
+///  ending the mint do not hold at the moment (the minter cannot pay, a read
+///  or a write failed, every fee has been offered): the holder is still told
+///  pending, with a longer `Retry-After`, and never `not_minted` or a new
+///  challenge.
+function pending(delayed = false): Outcome {
+  return { status: 202, body: delayed ? { pending: true, delayed: true } : { pending: true } };
+}
 
 function refusal(status: number, error: string, more: Record<string, unknown> = {}): Outcome {
   return { status, body: { error, ...more } };
@@ -92,7 +107,9 @@ export function pickupHashOf(pickup: string): string {
 /// What the server has minted for the account, as every answer of the mint
 ///  challenge endpoint names it: `tokenIds` lists each token minted for the
 ///  account that the account still holds (a fresh read each), and `pending`
-///  says a mint for it is not yet decided, with no id for it.
+///  says a mint for it is not yet decided, with no id for it. Throws when a
+///  read could not be taken: a token is never dropped from the list because
+///  the node did not answer.
 async function mintedFor(records: MintRecord[], deps: MintDeps): Promise<{ tokenIds: string[]; pending?: true }> {
   const tokenIds: string[] = [];
   for (const record of records) {
@@ -109,8 +126,10 @@ async function mintedFor(records: MintRecord[], deps: MintDeps): Promise<{ token
 /// GET of the mint challenge endpoint.
 ///
 ///  Anyone can ask for a challenge for any account, so nothing here reserves
-///  a token id, counts against a limit, or uses up eligibility: the only
-///  write is the nonce with the claimed account and the pickup hash.
+///  a token id, counts against a limit, or uses up eligibility, and nothing
+///  here sends anything: it reads the record, and its only write is the
+///  nonce with the claimed account and the pickup hash. The minter's line is
+///  advanced by verified requests and by the timer, never by this endpoint.
 ///
 ///  The eligibility function is not consulted here. Its answer would tell
 ///  anyone whether an address may mint, so this server gives it only after
@@ -126,15 +145,7 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
     return refusal(400, "invalid_request");
   }
 
-  let records = await store.byAccount(input.account);
-  const places = records.filter((r) => r.state === "open").map((r) => r.txNonce!);
-  if (places.length > 0) {
-    // Say where the account's mints stand now, not where they stood when
-    // someone last asked.
-    await advanceLine(deps, places.reduce((a, b) => (a > b ? a : b)));
-    records = await store.byAccount(input.account);
-  }
-
+  const records = await store.byAccount(input.account);
   let names: { tokenIds: string[]; pending?: true };
   try {
     names = await mintedFor(records, deps);
@@ -152,11 +163,7 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   const nonce = generateSiweNonce();
   const issuedAt = new Date(now());
   const expirationTime = new Date(now() + config.challengeTtlSeconds * 1000);
-  await store.issue(nonce, {
-    account: input.account,
-    pickupHash: input.pickupHash,
-    expiresAtMs: now() + config.nonceTtlSeconds * 1000,
-  });
+  await store.issue(nonce, { account: input.account, pickupHash: input.pickupHash, expiresAtMs: now() + config.nonceTtlSeconds * 1000 }, now());
   const message = buildMintChallengeMessage({
     domain: config.domain,
     uri: config.mintUri,
@@ -171,12 +178,18 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   return { status: 200, body: { message, nonce, expiresAt: expirationTime.toISOString(), ...names } };
 }
 
+interface Presentation {
+  message: string;
+  signature: Hex;
+  pickup: string;
+}
+
 /// POST to the mint endpoint: a mint proof and a pickup value.
 ///
 ///  The checks before the commit refuse without spending anything. From the
 ///  commit on, the answer is only ever where the mint of this proof stands.
-export async function mintRequest(input: { message: string; signature: Hex; pickup: string }, deps: MintDeps): Promise<Outcome> {
-  const { config, mintStore: store, mintChain } = deps;
+export async function mintRequest(input: Presentation, deps: MintDeps): Promise<Outcome> {
+  const { config, mintStore: store } = deps;
   const nowMs = (deps.now ?? Date.now)();
 
   // "A mint request that carries no pickup value is refused in the same way."
@@ -194,88 +207,44 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
   if (parsed.domain !== config.domain) {
     return refusal(400, "domain_mismatch");
   }
+  // The Contract, by chain id and contract address, is checked against the
+  // one this endpoint serves, never against anything the request names.
+  if (parsed.chainId !== config.chainId || resources[0] !== assetType(config.chainId, config.contract)) {
+    return refusal(400, "binding_mismatch");
+  }
   // The mint endpoint refuses a proof for any action other than mint, so an
-  // acquire proof never causes a mint. The Contract is checked against the one
-  // this endpoint serves, never against anything the request names. An
-  // acquire or action proof is refused here, before any nonce is looked up.
-  if (
-    parsed.chainId !== config.chainId ||
-    resources[0] !== assetType(config.chainId, config.contract) ||
-    resources[1] !== actionUrn(config.mintAction)
-  ) {
+  // acquire proof never causes a mint.
+  if (resources[1] !== actionUrn(config.mintAction)) {
     return refusal(400, "binding_mismatch");
   }
 
   const pickupHash = pickupHashOf(input.pickup);
   const messageDigest = requestKey(input.message);
   const proofDigest = requestKey(input.message, input.signature);
-  let verified = false;
 
   let record = await store.get(parsed.nonce);
+  let verifiedNow = false;
   if (!record) {
-    // First presentation. The nonce is looked up and not yet spent: the one
-    // step that spends it is the commit below.
     const issued = await store.challenge(parsed.nonce, nowMs);
-    if (!issued) {
-      return refusal(401, "nonce_invalid");
-    }
-    // "A proof whose challenge was issued with a hash MUST be refused as
-    // `invalid_request`, before its nonce is spent and without a mint, at
-    // every presentation that does not carry the matching value."
-    if (issued.pickupHash !== undefined && issued.pickupHash !== pickupHash) {
-      return refusal(400, "invalid_request");
-    }
-    const expirationMs = parsed.expirationTime ? parsed.expirationTime.getTime() : undefined;
-    if (expirationMs === undefined || expirationMs <= nowMs) {
-      return refusal(401, "challenge_expired");
-    }
-    // The claimed account is checked against the one stored with the nonce.
-    if (!isAddressEqual(issued.account, parsed.address)) {
-      return refusal(400, "binding_mismatch");
-    }
-    // A presentation that does not verify spends nothing, and a check that
-    // could not be taken leaves the proof as good as it was.
-    const signature = await checkSignature(deps, parsed.address, input.message, input.signature);
-    if (signature !== "valid") {
-      return signature === "invalid" ? refusal(401, "signature_invalid") : refusal(503, "read_failed");
-    }
-    verified = true;
-
-    // Eligibility, by the server's own rule. Before the mint there is no
-    // owner to read, so check (2) cannot decide this.
-    const admitted = deps.eligible ? await deps.eligible(issued.account) : true;
-    let gas = 0n;
-    let chainNonce = 0n;
-    let declined = false;
-    if (admitted) {
-      try {
-        const estimate = await mintChain.estimateMintGas(issued.account);
-        declined = estimate === null;
-        gas = ((estimate ?? 0n) * GAS_HEADROOM.times) / GAS_HEADROOM.over;
-        // The minter's nonce is read from the chain for every mint. The
-        // record adds the places of mints still in flight (see commit).
-        chainNonce = await mintChain.nonceAt(await mintChain.head());
-      } catch {
-        // Nothing is recorded and the nonce is unspent: the same proof can be
-        // presented again.
-        return refusal(503, "read_failed");
+    if (issued) {
+      // First presentation: verify, then commit.
+      const proof = { nonce: parsed.nonce, account: parsed.address, expirationTime: parsed.expirationTime };
+      const first = await firstPresentation(input, proof, issued, deps, nowMs);
+      if ("status" in first) {
+        return first;
+      }
+      record = first;
+      verifiedNow = true;
+    } else {
+      // No record a moment ago, and now no unspent nonce either. That is
+      // what a repeat sees when the first presentation committed between
+      // these two reads, so the record is read again before anything is
+      // refused: a repeat in progress is never `nonce_invalid`.
+      record = await store.get(parsed.nonce);
+      if (!record) {
+        return refusal(401, "nonce_invalid");
       }
     }
-    // The atomic step: the nonce is spent, the limit applied and the record
-    // written together. A proof the rule does not admit spends its nonce too.
-    record = await store.commit({
-      nonce: parsed.nonce,
-      account: issued.account,
-      messageDigest,
-      proofDigest,
-      pickupHash,
-      nowMs,
-      mintsPerAccount: config.mintsPerAccount,
-      refused: !admitted ? "not_eligible" : declined ? "not_minted" : undefined,
-      minter: mintChain.minter,
-      gas,
-      chainNonce,
-    });
   }
 
   // Whoever committed, the record decides what this presentation is. The
@@ -290,7 +259,7 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
   // A repeat may carry the same message and pickup value under another
   // signature (a contract account's signer need not produce the same bytes
   // twice), provided that signature verifies for the claimed account too.
-  if (record.proofDigest !== proofDigest && !verified) {
+  if (record.proofDigest !== proofDigest && !verifiedNow) {
     const signature = await checkSignature(deps, record.account, input.message, input.signature);
     if (signature !== "valid") {
       return signature === "invalid" ? refusal(401, "signature_invalid") : refusal(503, "read_failed");
@@ -299,106 +268,208 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
   return standing(record, deps, nowMs);
 }
 
+/// The first presentation of a mint proof: every check the floor asks for,
+///  then the eligibility rule, then the commit. Returns the record that
+///  stands for the nonce after the commit, or the refusal. Nothing before the
+///  commit spends anything: a presentation that does not verify, or a check
+///  that could not be taken, leaves the proof as good as it was.
+async function firstPresentation(
+  input: Presentation,
+  proof: { nonce: string; account: Address; expirationTime?: Date },
+  issued: IssuedMintChallenge,
+  deps: MintDeps,
+  nowMs: number,
+): Promise<Outcome | MintRecord> {
+  const { config, mintChain } = deps;
+  const pickupHash = pickupHashOf(input.pickup);
+
+  // "A proof whose challenge was issued with a hash MUST be refused as
+  // `invalid_request`, before its nonce is spent and without a mint, at every
+  // presentation that does not carry the matching value."
+  if (issued.pickupHash !== undefined && issued.pickupHash !== pickupHash) {
+    return refusal(400, "invalid_request");
+  }
+  if (proof.expirationTime === undefined || proof.expirationTime.getTime() <= nowMs) {
+    return refusal(401, "challenge_expired");
+  }
+  // The claimed account is checked against the one stored with the nonce.
+  if (!isAddressEqual(issued.account, proof.account)) {
+    return refusal(400, "binding_mismatch");
+  }
+  const signature = await checkSignature(deps, proof.account, input.message, input.signature);
+  if (signature !== "valid") {
+    return signature === "invalid" ? refusal(401, "signature_invalid") : refusal(503, "read_failed");
+  }
+
+  // Eligibility, by the server's own rule. Before the mint there is no owner
+  // to read, so check (2) cannot decide this.
+  const admitted = deps.eligible ? await deps.eligible(issued.account) : true;
+  let gas = 0n;
+  let chainNonce = 0n;
+  let sinceBlock = 0n;
+  let declined = false;
+  if (admitted) {
+    try {
+      const estimate = await mintChain.estimateMintGas(issued.account);
+      gas = ((estimate ?? 0n) * GAS_HEADROOM.times) / GAS_HEADROOM.over;
+      // The server declines a mint the Contract would refuse, and one that
+      // asks for more gas than it is willing to pay for: a recipient that
+      // runs code during the mint must not set the price.
+      declined = estimate === null || gas > BigInt(config.mintGasCeiling);
+      // The minter's nonce is read from the chain for every mint. The record
+      // adds the places of mints still in flight (see commit).
+      sinceBlock = await mintChain.head();
+      chainNonce = await mintChain.nonceAt(sinceBlock);
+    } catch {
+      // Nothing is recorded and the nonce is unspent: the same proof can be
+      // presented again.
+      return refusal(503, "read_failed");
+    }
+  }
+  // The atomic step: the nonce is spent, the limit applied and the record
+  // written together. A proof the rule does not admit spends its nonce too.
+  return deps.mintStore.commit({
+    nonce: proof.nonce,
+    account: issued.account,
+    messageDigest: requestKey(input.message),
+    proofDigest: requestKey(input.message, input.signature),
+    pickupHash,
+    nowMs,
+    mintsPerAccount: config.mintsPerAccount,
+    refused: !admitted ? "not_eligible" : declined ? "not_minted" : undefined,
+    minter: mintChain.minter,
+    gas,
+    chainNonce,
+    sinceBlock,
+  });
+}
+
 /// Answer a verified presentation, first or repeated, with where its mint
 ///  stands. Nothing here sends a second mint for a repeat, and nothing judges
 ///  the nonce or the expiration again: both were judged at the first
-///  presentation.
+///  presentation. A failure here, of the chain or of the store, is a delay.
 async function standing(record: MintRecord, deps: MintDeps, nowMs: number): Promise<Outcome> {
-  const { config, mintStore: store, passStore } = deps;
-
+  let delayed = false;
   if (record.state === "open") {
-    await advanceLine(deps, record.txNonce);
-    record = (await store.get(record.nonce)) ?? record;
+    try {
+      delayed = await advanceLine(deps, record.txNonce);
+      record = (await deps.mintStore.get(record.nonce)) ?? record;
+    } catch {
+      return pending(true);
+    }
   }
-
   switch (record.state) {
     case "open":
-      return PENDING;
+      return pending(delayed);
     case "not_eligible":
       return refusal(403, "not_eligible");
     case "not_minted":
       return refusal(409, "not_minted");
     case "already_minted":
       try {
-        return refusal(409, "already_minted", await mintedFor(await store.byAccount(record.account), deps));
+        return refusal(409, "already_minted", await mintedFor(await deps.mintStore.byAccount(record.account), deps));
       } catch {
         return refusal(503, "read_failed");
       }
     case "minted":
-      break;
+      return answerMinted(record, deps, nowMs);
   }
+}
+
+/// The answer for a mint whose outcome is decided as minted. Read straight
+///  down: each return has one reason, stated above it.
+async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): Promise<Outcome> {
+  const { config, passStore } = deps;
   const tokenId = record.tokenId!;
+  const account = record.account;
   const idOnly: Outcome = { status: 200, body: { tokenId } };
 
-  // The repeat window runs from when the mint's outcome was decided: until
-  // then the request was in progress. After it, a presentation of a proof
-  // this server verified and minted for is never `nonce_invalid`, which
-  // would tell a holder whose mint landed that it failed. It is told which
-  // token was minted, and no more: no manifest, so a whole request captured
-  // and presented late opens nothing, and the pass is acquired under Gated
-  // acquisition with an ordinary acquire proof.
+  // 1. The repeat window is over. It runs from when the outcome was decided.
+  //    After it the proof opens nothing: the holder is told which token was
+  //    minted (never `nonce_invalid`, which would say the mint failed) and
+  //    acquires the pass with an ordinary acquire proof. A whole request
+  //    captured and presented late gets the same, which is nothing.
   if (nowMs - record.decidedAtMs! > config.mintRepeatWindowSeconds * 1000) {
     return idOnly;
   }
 
-  // The fresh read follows the mint, and is taken again for every repeat. It
-  // is taken at the head the node names now, never at the mint's own block: a
-  // node may no longer serve state that old. A head behind the mint cannot
-  // see the token, and a read that cannot be taken yet is pending: never
-  // `not_owner` (which says do not retry) and never `read_failed` (whose
-  // retry is a fresh challenge, and so a second mint).
+  // 2. The fresh read cannot be taken yet. It follows the mint and is taken
+  //    again for every repeat, at the head the node names now, never at the
+  //    mint's own block (a node may no longer serve state that old). A head
+  //    behind the mint cannot see the token; a read that fails says nothing.
+  //    Both are pending: never `not_owner` (which says do not retry) and
+  //    never `read_failed` (whose retry is a fresh challenge, a second mint).
   let owner: Address | null;
+  let head: bigint;
   try {
-    const head = await deps.mintChain.head();
+    head = await deps.mintChain.head();
     if (head < record.mintBlock!) {
-      return PENDING;
+      return pending();
     }
     owner = await deps.chain.ownerOf(config.contract, tokenId, head);
   } catch {
-    return PENDING;
+    return pending(true);
   }
-  if (owner === null || !isAddressEqual(owner, record.account)) {
+
+  // 3. The read was taken at a block no older than the mint's and the account
+  //    is not the owner: the token has moved. The read is also the
+  //    observation that retires whatever was issued to the account.
+  if (owner === null || !isAddressEqual(owner, account)) {
+    passStore.retireOnLoss(tokenId, account, head);
     return refusal(403, "not_owner");
   }
 
-  // A repeat of a request whose manifest an answer has already carried. It
-  // issues nothing. It receives the same manifest only while nothing has
-  // happened to the token's passes since: no acquisition through the gated
-  // manifest route, by this account or another, and no rotation. Otherwise
-  // it is answered with the token id and no manifest.
-  if (record.manifestUrl !== undefined) {
-    const manifest = passStore.getManifest(tokenId);
-    const untouched = passStore.issuanceCount(tokenId) === record.manifestIssuance && manifest.formats.apple === record.manifestUrl;
-    return untouched ? { status: 200, body: { tokenId, manifest } } : idOnly;
-  }
-
-  // No answer has carried the manifest yet. If passes were already issued for
-  // the token, the account acquired it through the gated manifest route in
-  // the meantime (or another account did): the mint proof issues nothing.
-  if (passStore.lastIssuedTo(tokenId) !== undefined) {
+  // 4. The account has since acquired the token's pass, or rotated it, with
+  //    a proof of its own under Gated acquisition. From then on that is how
+  //    it reaches the pass; the mint proof carries no manifest.
+  if (passStore.issuedOnProof(tokenId, account)) {
     return idOnly;
   }
 
-  // The first answer that carries the manifest. It is the account's first
-  // claim of the token under Gated acquisition: URLs are issued to it before
-  // the manifest is returned.
-  passStore.recordIssuance(tokenId, record.account);
-  const manifest = passStore.rotateOnTransfer(tokenId);
-  // What this answer carries goes on the record before the answer leaves, so
-  // a repeat can tell whether it is still current.
-  try {
-    const carried = { manifestUrl: manifest.formats.apple, manifestIssuance: passStore.issuanceCount(tokenId) };
-    if (!(await store.update(record.nonce, record.version, carried))) {
-      return PENDING;
+  const last = passStore.lastIssuedTo(tokenId);
+  const issuedToAccount = last !== undefined && isAddressEqual(last, account);
+
+  // 5. A repeat of a request whose manifest an answer already carried, and
+  //    the URLs that answer carried were retired: by the account losing
+  //    entitlement, or by another account's claim while it had.
+  if (record.manifestUrl !== undefined && !(issuedToAccount && passStore.getManifest(tokenId).formats.apple === record.manifestUrl)) {
+    return idOnly;
+  }
+
+  // 6. The answer carries the manifest. It is the account's first claim of
+  //    the token under Gated acquisition: unless the token's passes are
+  //    already issued to it (a repeat, or a first answer whose record could
+  //    not be written), URLs are issued to it and every URL issued to any
+  //    other account for this token id is retired. Another account can hold
+  //    URLs for the id: a reorganization can give it this id first.
+  let manifest: PassManifest;
+  if (issuedToAccount) {
+    passStore.foundEntitled(tokenId, account, head);
+    manifest = passStore.getManifest(tokenId);
+  } else {
+    passStore.recordIssuance(tokenId, account, { block: head, byMint: true });
+    manifest = passStore.rotateOnTransfer(tokenId);
+  }
+  // What the first such answer carried goes on the record before the answer
+  // leaves, so a repeat can tell whether it is still current. If the store
+  // cannot take the write, the answer waits; the next presentation finds the
+  // passes issued to the account and gets the manifest.
+  if (record.manifestUrl === undefined) {
+    try {
+      if (!(await deps.mintStore.update(record.nonce, record.version, { manifestUrl: manifest.formats.apple }))) {
+        return pending();
+      }
+    } catch {
+      return pending(true);
     }
-  } catch {
-    return PENDING;
   }
   return { status: 200, body: { tokenId, manifest } };
 }
 
 /// Carry the minter's line forward: every pending record, lowest transaction
 ///  nonce first, up to and including `upTo` (the whole line when omitted).
+///  Returns whether any of them is delayed: the documented conditions for
+///  ending it do not hold right now.
 ///
 ///  A mint can only land once every transaction nonce below its own is
 ///  consumed, so the bound on pending has to hold for every place in the
@@ -410,35 +481,73 @@ async function standing(record: MintRecord, deps: MintDeps, nowMs: number): Prom
 ///  A record that cannot be moved now (the node or the store failed) is left
 ///  as it is and stays pending: a failure after the commit only ever delays
 ///  an answer.
-export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<void> {
+export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolean> {
   const nowMs = (deps.now ?? Date.now)();
+  let delayed = false;
   for (const record of await deps.mintStore.open()) {
     if (upTo !== undefined && record.txNonce! > upTo) {
       break;
     }
     try {
-      await advance(record, deps, nowMs);
+      delayed = (await advance(record, deps, nowMs)) || delayed;
     } catch {
       // Still pending. The next request or the next tick tries again.
+      delayed = true;
     }
+  }
+  return delayed;
+}
+
+/// One step for one pending record: ask the chain, write down an outcome it
+///  has decided, and send only where it says nothing is mined. Every write is
+///  conditional on the record being as it was read: when the store answers
+///  that it wrote nothing, somebody else moved the record, and this step ends
+///  there. It is never repeated in a loop; the caller answers with where the
+///  mint stands. Returns whether the record is delayed.
+async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promise<boolean> {
+  // The record names the account its mint is sent from. A record of another
+  // minter account is not on this line, and nothing is concluded about it.
+  if (!isAddressEqual(record.minter!, deps.mintChain.minter)) {
+    throw new Error("the record's mint is sent from another account");
+  }
+  const said = await chainSays(record, deps);
+  switch (said.outcome) {
+    case "minted":
+      await deps.mintStore.update(record.nonce, record.version, { state: "minted", tokenId: said.tokenId, mintBlock: said.block, decidedAtMs: nowMs });
+      return false;
+    case "not_minted":
+      await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" });
+      return false;
+    case "not_deep_yet":
+      return false;
+    case "nothing_mined":
+      return sendNext(record, deps, nowMs);
   }
 }
 
-/// One step for one pending record. Every write is conditional on the record
-///  being as it was read: when the store answers that it wrote nothing,
-///  somebody else moved the record, and this step ends there. It is never
-///  repeated in a loop; the caller answers with where the mint stands.
-async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promise<void> {
-  const { config, mintChain: chain, mintStore: store } = deps;
-  const txNonce = record.txNonce!;
+/// What the chain says became of a record's place in the minter's line.
+///   - "not_deep_yet": the transaction nonce is consumed, and what consumed it
+///     is not yet the stated depth deep.
+///   - "nothing_mined": the transaction nonce is not consumed.
+type ChainSays =
+  | { outcome: "minted"; tokenId: string; block: bigint }
+  | { outcome: "not_minted" }
+  | { outcome: "not_deep_yet" }
+  | { outcome: "nothing_mined" };
 
-  // The chain decides the outcome. The record says where to look (the hashes
-  // sent at this transaction nonce); the chain says which of them consumed
-  // it. The outcome is decided once that is `mintDepthBlocks` deep, and the
-  // token id is taken from the logs only then: an id from a counter can still
-  // change before that.
+/// Ask the chain. The record says where to look; the chain decides. Every
+///  conclusion here rests on reads that answered: a read that throws leaves
+///  by the throw, and is never taken for "no receipt" or "no mint".
+async function chainSays(record: MintRecord, deps: MintDeps): Promise<ChainSays> {
+  const { config, mintChain: chain } = deps;
+  const txNonce = record.txNonce!;
   const head = await chain.head();
   const deep = head - BigInt(config.mintDepthBlocks);
+
+  // The transactions the record says were sent at this nonce. One of them
+  // mined is what consumed it. The outcome is decided once that is
+  // `mintDepthBlocks` deep, and the token id is taken from the logs only
+  // then: an id from a counter can still change before that.
   let mined = false;
   for (const sent of record.sent) {
     const receipt = await chain.receipt(sent.hash);
@@ -452,25 +561,46 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
     // A cancellation, a revert, or logs that do not show exactly one mint to
     // the account: the proof resolves nothing.
     const tokenId = sent.kind === "mint" ? mintedTokenId(receipt, config.contract, record.account) : null;
-    await store.update(
-      record.nonce,
-      record.version,
-      tokenId === null ? { state: "not_minted" } : { state: "minted", tokenId, mintBlock: receipt.blockNumber, decidedAtMs: nowMs },
-    );
-    return;
+    return tokenId === null ? { outcome: "not_minted" } : { outcome: "minted", tokenId, block: receipt.blockNumber };
   }
   if (mined) {
-    return;
+    return { outcome: "not_deep_yet" };
   }
 
-  // Nothing sent at this nonce is mined, and that is known: every receipt
-  // read above answered. (A read that throws leaves this function by the
-  // throw. An error is never an answer, so it is never read as "no receipt",
-  // and nothing below is concluded from it.)
-  //
-  // Sign what is due and has not been signed yet: the mint itself, or, once
-  // the documented time has passed since a node first took it, a
-  // cancellation, and another at a higher fee each time it passes again.
+  // No receipt for anything on the record. The minter's own count says
+  // whether the place is consumed all the same.
+  if ((await chain.nonceAt(head)) <= txNonce) {
+    return { outcome: "nothing_mined" };
+  }
+
+  // Consumed, by a transaction the record does not name (the operator sent
+  // one by hand), or by one of ours whose receipt the node does not serve.
+  // Nothing more is sent at this place. `not_minted` waits until the
+  // consuming transaction is the stated depth deep and the Contract's own
+  // logs, over the blocks in which the nonce was consumed, show no mint to
+  // the account. One mint there is the outcome. The count is read at head
+  // minus the depth, never at an old block.
+  if (deep <= record.sinceBlock! || (await chain.nonceAt(deep)) <= txNonce) {
+    return { outcome: "not_deep_yet" };
+  }
+  const mints = await chain.mintsTo(record.account, record.sinceBlock! + 1n, deep);
+  const [only] = mints;
+  if (only === undefined) {
+    return { outcome: "not_minted" };
+  }
+  if (mints.length > 1) {
+    throw new Error("more than one mint to the account where the nonce was consumed: an operator decides");
+  }
+  return { outcome: "minted", tokenId: only.tokenId, block: only.blockNumber };
+}
+
+/// What to send next for a record whose place is not consumed: the mint
+///  itself, or, once the documented time has passed since a node first took
+///  it, a cancellation, and another at a higher fee each time it passes
+///  again. Returns whether the record is delayed.
+async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Promise<boolean> {
+  const { config, mintChain: chain, mintStore: store } = deps;
+  const txNonce = record.txNonce!;
   const cancelled = record.sent.filter((s) => s.kind === "cancel").length;
   const waited = record.sentAtMs === undefined ? 0 : nowMs - record.sentAtMs;
   const due = Math.min(MAX_CANCELLATIONS, Math.floor(waited / (config.mintCancelAfterSeconds * 1000)));
@@ -485,7 +615,7 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
     // "It MUST record the hash of everything it sends at that transaction
     // nonce, each before it is sent."
     if (!(await store.update(record.nonce, version, { sent: [...record.sent, next] }))) {
-      return;
+      return false;
     }
     version += 1;
   }
@@ -493,8 +623,9 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
   // node can forget a transaction it accepted, what was sent before.
   const newest = next ?? record.sent[record.sent.length - 1];
   if (!newest) {
-    return;
+    return false;
   }
+  let delayed = false;
   try {
     await chain.send(newest.raw);
   } catch (error) {
@@ -502,11 +633,15 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
     // clock toward cancellation; the holder keeps the pending answer, and
     // the same mint goes out for the same proof when the minter can send.
     if (error instanceof SendRefused) {
-      return;
+      return true;
     }
     // Otherwise a node may have taken it, and the clock has to run.
+    delayed = true;
   }
   if (record.sentAtMs === undefined) {
     await store.update(record.nonce, version, { sentAtMs: nowMs });
   }
+  // Every cancellation fee has been offered and the place is still not
+  // consumed: the documented time no longer holds.
+  return delayed || (!next && cancelled === MAX_CANCELLATIONS);
 }

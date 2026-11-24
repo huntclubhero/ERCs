@@ -1,16 +1,17 @@
 import {
-  BaseError,
-  ContractFunctionRevertedError,
   encodeFunctionData,
   getAddress,
-  InsufficientFundsError,
   keccak256,
+  parseAbiItem,
   TransactionReceiptNotFoundError,
+  zeroAddress,
   type Address,
   type Hex,
   type LocalAccount,
   type PublicClient,
 } from "viem";
+
+import { isRevert } from "./chainReader.js";
 
 /// The chain as the mint endpoint sees it (First issuance at mint).
 ///
@@ -75,6 +76,12 @@ export interface MintChain {
   ///  mined. Null is an answer: the node was asked and has no receipt. A read
   ///  that could not be taken throws, and is never reported as null.
   receipt(hash: Hex): Promise<MintReceipt | null>;
+  /// Every mint the Contract made to `account` (an ERC-721 `Transfer` from
+  ///  the zero address) in the blocks `fromBlock` to `toBlock`, both included,
+  ///  whoever sent it. Asked only where the mint's transaction nonce was
+  ///  consumed and no transaction on the record is found to have consumed it.
+  ///  Throws when the logs cannot be read.
+  mintsTo(account: Address, fromBlock: bigint, toBlock: bigint): Promise<Array<{ tokenId: string; blockNumber: bigint }>>;
 }
 
 /// Thrown by `send` when the node definitely refused the transaction, for
@@ -115,6 +122,29 @@ export function mintedTokenId(receipt: MintReceipt, contract: Address, account: 
   return mints.length === 1 && tokenId !== undefined ? BigInt(tokenId).toString() : null;
 }
 
+const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)");
+
+/// What a node says when it refuses a transaction outright, so that nothing
+///  was sent: the minter cannot pay for it, it offers less than the block's
+///  base fee, or it asks for more gas than a block holds. These are the
+///  words of geth and of anvil; viem gives a raw send no class of its own for
+///  them, so the words are what there is to go by. "nonce too low" and
+///  "replacement transaction underpriced" are deliberately not here: they do
+///  not say that nothing of ours is on its way.
+const REFUSED = /insufficient funds|max fee per gas less than block base fee|fee cap less than block base fee|intrinsic gas too low|exceeds block gas limit/i;
+
+/// What a node says when it already holds the very transaction: it is sent.
+const ALREADY_HAS_IT = /already known|known transaction|already imported/i;
+
+/// The node's own words in an error from viem: the innermost message.
+function nodeSaid(error: unknown): string {
+  let e: unknown = error;
+  while (e instanceof Error && e.cause instanceof Error) {
+    e = e.cause;
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
 const MINT_ABI = [
   {
     type: "function",
@@ -128,9 +158,9 @@ const MINT_ABI = [
 /// Production mint chain: an externally owned minter over a viem public
 ///  client, calling `mint(address)` as the reference Contract defines it.
 ///  Transactions are signed locally and sent raw, so the bytes on record are
-///  the bytes that were sent. The suite does not exercise this function (it
-///  needs a node); it is here to show that the interface asks for nothing a
-///  node does not offer.
+///  the bytes that were sent. `test/adapters.test.ts` holds its error
+///  handling to what nodes actually answer; the rest of the suite runs
+///  against a fake chain.
 ///
 ///  Fees: a mint offers what the node estimates at signing time. A
 ///  cancellation offers twice that, doubled again for each earlier attempt, so
@@ -177,8 +207,8 @@ export function publicClientMintChain(client: PublicClient, account: LocalAccoun
         });
       } catch (error) {
         // A revert is an answer (the Contract would refuse); anything else is
-        // a read that could not be taken.
-        if (error instanceof BaseError && error.walk((e) => e instanceof ContractFunctionRevertedError)) {
+        // a read that could not be taken, and is rethrown (see isRevert).
+        if (isRevert(error)) {
           return null;
         }
         throw error;
@@ -199,11 +229,26 @@ export function publicClientMintChain(client: PublicClient, account: LocalAccoun
       try {
         await client.sendRawTransaction({ serializedTransaction: raw });
       } catch (error) {
-        if (error instanceof BaseError && error.walk((e) => e instanceof InsufficientFundsError)) {
-          throw new SendRefused("the minter cannot pay for the transaction");
+        const said = nodeSaid(error);
+        if (ALREADY_HAS_IT.test(said)) {
+          return;
+        }
+        if (REFUSED.test(said)) {
+          throw new SendRefused(said);
         }
         throw error;
       }
+    },
+
+    async mintsTo(account, fromBlock, toBlock) {
+      const logs = await client.getLogs({
+        address: contract,
+        event: TRANSFER_EVENT,
+        args: { from: zeroAddress, to: account },
+        fromBlock,
+        toBlock,
+      });
+      return logs.map((log) => ({ tokenId: log.args.tokenId!.toString(), blockNumber: log.blockNumber }));
     },
 
     async receipt(hash) {

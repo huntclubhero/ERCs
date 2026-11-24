@@ -22,6 +22,10 @@ import type { CommitInput, MintRecord, MintStore } from "../src/mintStore.js";
 ///   - `keepState`: the node answers state reads only this many blocks back.
 ///   - `failReads(true)`: every call throws.
 ///   - `failReceipts`: only the receipt read throws.
+///   - `hideReceipts`: the receipt read answers "none" for everything, as a
+///     receipt index that trails the chain does.
+///   - `failLogs`: the search of the Contract's mint logs throws.
+///   - `holdCancels`: a cancellation sent while this is on stays pending too.
 ///   - `refuseSends`: the node definitely refuses every transaction (the
 ///     minter cannot pay).
 ///   - `mintFromElsewhere`, `useMinterNonce`, `transfer`: things that happen
@@ -45,6 +49,7 @@ interface State {
   counts: Map<Address, bigint>;
   owners: Map<string, Address>;
   receipts: Map<Hex, MintReceipt>;
+  mints: Array<{ to: Address; tokenId: string; blockNumber: bigint }>;
   nextId: bigint;
 }
 
@@ -64,6 +69,9 @@ export class FakeMintChain implements MintChain, ChainReader {
   revertMints = false;
   soldOut = false;
   failReceipts = false;
+  hideReceipts = false;
+  failLogs = false;
+  holdCancels = false;
   refuseSends = false;
   lag = 0;
   keepState = Number.MAX_SAFE_INTEGER;
@@ -128,14 +136,24 @@ export class FakeMintChain implements MintChain, ChainReader {
     if (tx.nonce < consumed) {
       throw new Error("nonce too low");
     }
-    this.pool.push({ ...tx, held: tx.kind === "mint" && this.holdMints });
+    this.pool.push({ ...tx, held: (tx.kind === "mint" && this.holdMints) || (tx.kind === "cancel" && this.holdCancels) });
   }
 
   async receipt(hash: Hex): Promise<MintReceipt | null> {
     if (this.failReceipts) {
       throw new Error("receipt read failed");
     }
+    if (this.hideReceipts) {
+      return null;
+    }
     return this.replay(this.nodeHead()).receipts.get(hash) ?? null;
+  }
+
+  async mintsTo(account: Address, fromBlock: bigint, toBlock: bigint): Promise<Array<{ tokenId: string; blockNumber: bigint }>> {
+    if (this.failLogs || toBlock > this.nodeHead()) {
+      throw new Error("logs could not be read");
+    }
+    return this.replay(toBlock).mints.filter((mint) => mint.to === account && mint.blockNumber >= fromBlock);
   }
 
   // What a test calls.
@@ -245,7 +263,7 @@ export class FakeMintChain implements MintChain, ChainReader {
   }
 
   private replay(upTo: bigint): State {
-    const state: State = { counts: new Map(), owners: new Map(), receipts: new Map(), nextId: 0n };
+    const state: State = { counts: new Map(), owners: new Map(), receipts: new Map(), mints: [], nextId: 0n };
     for (let n = 1; n <= Number(upTo); n += 1) {
       let mintsInBlock = 0;
       for (const tx of this.blocks[n] ?? []) {
@@ -263,6 +281,7 @@ export class FakeMintChain implements MintChain, ChainReader {
             mintsInBlock += 1;
             state.nextId += 1n;
             state.owners.set(state.nextId.toString(), tx.to!);
+            state.mints.push({ to: tx.to!, tokenId: state.nextId.toString(), blockNumber: BigInt(n) });
             receipt.logs = [{ address: this.contract, topics: [TRANSFER_TOPIC, word(0n), word(tx.to!), word(state.nextId)] }];
           }
         }
@@ -294,6 +313,8 @@ export class FakeMintChain implements MintChain, ChainReader {
 /// A mint store that can be made to fail the ways a real one does.
 ///   - `throwCommits`, `throwUpdates`: the next so many writes throw, as a
 ///     store that is down, or a server that dies at that write, would.
+///   - `throwOnUpdate`: the update with this number, counted from 1 over the
+///     life of the store, throws, and no other does.
 ///   - `silentUpdates`: every update answers "nothing written" and writes
 ///     nothing.
 ///
@@ -304,6 +325,7 @@ export class FakeMintChain implements MintChain, ChainReader {
 export interface FlakyMintStore extends MintStore {
   throwCommits: number;
   throwUpdates: number;
+  throwOnUpdate: number;
   silentUpdates: boolean;
   refusedUpdates: number;
   commits: CommitInput[];
@@ -313,10 +335,12 @@ export interface FlakyMintStore extends MintStore {
 export function flaky(inner: MintStore): FlakyMintStore {
   const nonces = new Set<string>();
   const refused = new Map<string, number>();
+  let updates = 0;
   const store: FlakyMintStore = {
     ...inner,
     throwCommits: 0,
     throwUpdates: 0,
+    throwOnUpdate: 0,
     silentUpdates: false,
     refusedUpdates: 0,
     commits: [],
@@ -330,6 +354,10 @@ export function flaky(inner: MintStore): FlakyMintStore {
       return inner.commit(input);
     },
     async update(nonce, version, patch) {
+      updates += 1;
+      if (updates === store.throwOnUpdate) {
+        throw new Error("store unavailable");
+      }
       if (store.throwUpdates > 0) {
         store.throwUpdates -= 1;
         throw new Error("store unavailable");

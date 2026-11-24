@@ -286,4 +286,45 @@ describe("the ERC-1155 binding: losing entitlement", () => {
     h.balances.set(holder.address, ID, 1n);
     expect((await download(h, url)).status).toBe(404);
   });
+
+  it("moves the pass's date forward on every read that finds the account entitled, so a read older than that retires nothing", async () => {
+    const h = build();
+    const holder = newSigner();
+    h.balances.set(holder.address, ID, 1n);
+    const url = (await claim(h, holder)).body.formats.apple as string;
+    // The balance leaves and comes back, and nobody reads in between.
+    h.balances.set(holder.address, ID, 0n);
+    h.balances.set(holder.address, ID, 1n);
+    expect((await download(h, url)).status).toBe(200);
+    // A node one block behind still sees the empty balance.
+    h.balances.lag = 1;
+    expect((await download(h, url)).status).toBe(503);
+    h.balances.lag = 0;
+    expect((await download(h, url)).status).toBe(200);
+  });
+
+  it("changes nothing on a download whose read cannot be taken", async () => {
+    const h = build();
+    const holder = newSigner();
+    h.balances.set(holder.address, ID, 1n);
+    const url = (await claim(h, holder)).body.formats.apple as string;
+    h.balances.failing = true;
+    const res = await download(h, url);
+    expect(res.status).toBe(503);
+    expect(res.body.error).toBe("read_failed");
+    h.balances.failing = false;
+    expect((await download(h, url)).status).toBe(200);
+  });
+
+  it("changes nothing in a holdings check whose read cannot be taken", async () => {
+    const h = build();
+    const holder = newSigner();
+    h.balances.set(holder.address, ID, 1n);
+    const url = (await claim(h, holder)).body.formats.apple as string;
+    h.balances.failing = true;
+    await checkHoldings(h.binding);
+    h.balances.failing = false;
+    expect(h.passes.issued()).toEqual([{ tokenId: ID, account: holder.address }]);
+    expect((await download(h, url)).status).toBe(200);
+  });
 });
