@@ -132,6 +132,15 @@ describe("the production mint chain: the fee ceiling stated as a number", () => 
   });
 });
 
+describe("the production mint chain: the head block, read for two stated conditions", () => {
+  it("reads the newest block's number, its own time in milliseconds and its base fee in one call, and throws on a node error", async () => {
+    const chain = publicClientMintChain(clientAnswering({}), minter, CONTRACT, 1);
+    expect(await chain.latestBlock()).toEqual({ number: 100n, timestampMs: 1_000, baseFeePerGas: 1_000_000_000n });
+    const failing = publicClientMintChain(clientAnswering({ eth_getBlockByNumber: rpcError(-32603, "Internal error") }), minter, CONTRACT, 1);
+    expect(await thrown(() => failing.latestBlock())).toBeInstanceOf(Error);
+  });
+});
+
 describe("the production mint chain: a later transaction at a nonce outbids what was signed there", () => {
   /// A node whose base fee the test moves.
   function clientWithBaseFee(gwei: { base: bigint }): PublicClient {
@@ -366,6 +375,13 @@ describe("the production verifier: a check that could not be taken is not a sign
 
 describe.skipIf(!process.env.ANVIL_URL)("the production adapters against a real anvil node (ANVIL_URL)", () => {
   const client = () => createPublicClient({ transport: http(process.env.ANVIL_URL, { retryCount: 0 }) });
+
+  it("reads the head block with a time near the wall clock and a base fee", async () => {
+    const chain = publicClientMintChain(client(), privateKeyToAccount(generatePrivateKey()), CONTRACT, await client().getChainId());
+    const head = await chain.latestBlock();
+    expect(head.number >= 0n && head.baseFeePerGas !== undefined).toBe(true);
+    expect(Math.abs(Date.now() - head.timestampMs) < 24 * 3600 * 1000).toBe(true);
+  });
 
   it("raises SendRefused for a mint sent from a minter with no funds", async () => {
     const chain = publicClientMintChain(client(), minter, CONTRACT, await client().getChainId());
