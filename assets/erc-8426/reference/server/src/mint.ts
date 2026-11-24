@@ -108,6 +108,13 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   const { config, mintStore: store } = deps;
   const now = deps.now ?? Date.now;
 
+  // "A Pass Issuer MAY refuse, as `invalid_request`, a mint challenge request
+  // that carries no hash": without one, whoever presents the proof first sets
+  // its pickup value.
+  if (config.mintRequirePickupHash && input.pickupHash === undefined) {
+    return refusal(400, "invalid_request");
+  }
+
   let records = await store.byAccount(input.account);
   const places = records.filter((r) => r.state === "open").map((r) => r.txNonce!);
   if (places.length > 0) {
@@ -330,28 +337,37 @@ async function standing(record: MintRecord, deps: MintDeps, nowMs: number): Prom
     return refusal(403, "not_owner");
   }
 
-  // This answer carries the manifest. If it is the first to, the window opens
-  // now, and it opens on the record before the answer leaves.
-  if (record.manifestAtMs === undefined) {
-    try {
-      if (!(await store.update(record.nonce, record.version, { manifestAtMs: nowMs }))) {
-        return PENDING;
-      }
-    } catch {
-      return PENDING;
-    }
+  // A repeat of a request whose manifest an answer has already carried. It
+  // issues nothing: it receives the same URLs while they are current. "A
+  // repeat MUST NOT carry a manifest once the acquisition URLs that the first
+  // answer carried have been retired, by a rotation or because the account
+  // lost entitlement: it is then answered with `tokenId` and no `manifest`,
+  // and the pass is acquired under Gated acquisition."
+  if (record.manifestAtMs !== undefined) {
+    const manifest = passStore.getManifest(tokenId);
+    return manifest.formats.apple === record.manifestUrl ? { status: 200, body: { tokenId, manifest } } : { status: 200, body: { tokenId } };
   }
 
-  // The account's first claim of the token under Gated acquisition: URLs are
-  // issued to it before the manifest is returned (see GET /manifest/:tokenId
-  // for the same three lines). A repeat finds the account already recorded
-  // and receives the same URLs.
+  // The first answer that carries the manifest. It is the account's first
+  // claim of the token under Gated acquisition: URLs are issued to it before
+  // the manifest is returned (see GET /manifest/:tokenId for the same three
+  // lines).
   const last = passStore.lastIssuedTo(tokenId);
   passStore.recordIssuance(tokenId, record.account);
   if (last === undefined || !isAddressEqual(last, record.account)) {
     passStore.rotateOnTransfer(tokenId);
   }
-  return { status: 200, body: { tokenId, manifest: passStore.getManifest(tokenId) } };
+  const manifest = passStore.getManifest(tokenId);
+  // The window opens now, and it opens on the record, with the URL this
+  // answer carries, before the answer leaves.
+  try {
+    if (!(await store.update(record.nonce, record.version, { manifestAtMs: nowMs, manifestUrl: manifest.formats.apple }))) {
+      return PENDING;
+    }
+  } catch {
+    return PENDING;
+  }
+  return { status: 200, body: { tokenId, manifest } };
 }
 
 /// Carry the minter's line forward: every pending record, lowest transaction

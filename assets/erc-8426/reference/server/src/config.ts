@@ -103,9 +103,16 @@ export interface ServerConfig {
   mintCancelAfterSeconds: number;
 
   /// The documented repeat window of a mint request, counted from the first
-  ///  answer that carried the manifest. Longer than `repeatWindowSeconds`:
-  ///  the pass is built and added to a device wallet inside it.
+  ///  answer that carried the manifest. Short, no longer than a Client needs
+  ///  to retry an answer it lost: a captured request, proof and pickup value
+  ///  together, is good for as long as the window is open.
   mintRepeatWindowSeconds: number;
+
+  /// Whether a mint challenge request must carry the hash of the Client's
+  ///  pickup value. When true, a request without `pickupHash` is refused as
+  ///  `invalid_request`, so no proof exists whose pickup value is set by
+  ///  whoever presents it first.
+  mintRequirePickupHash: boolean;
 }
 
 /// A ready-to-use configuration. The chain id and contract mirror the values in
@@ -130,7 +137,8 @@ export function defaultConfig(overrides: Partial<ServerConfig> = {}): ServerConf
     mintsPerAccount: 1,
     mintDepthBlocks: 12,
     mintCancelAfterSeconds: 120,
-    mintRepeatWindowSeconds: 600,
+    mintRepeatWindowSeconds: 60,
+    mintRequirePickupHash: false,
   };
   // Apply only the overrides that are actually set, so an unset environment
   // variable never clobbers a default with undefined.

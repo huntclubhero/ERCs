@@ -84,6 +84,9 @@ export interface MintRecord {
   /// When the first answer that carried the manifest was given. The repeat
   ///  window runs from here.
   manifestAtMs?: number;
+  /// An acquisition URL that answer carried. A repeat receives the manifest
+  ///  again only while this is still the token's current URL.
+  manifestUrl?: string;
 }
 
 export interface CommitInput {

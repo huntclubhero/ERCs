@@ -127,6 +127,15 @@ describe("the mint challenge (First issuance at mint)", () => {
     expect(badHash.body.error).toBe("invalid_request");
   });
 
+  it("refuses a challenge request that carries no pickup hash, where the issuer requires one", async () => {
+    const h = build({ mintRequirePickupHash: true });
+    const signer = newSigner();
+    const without = await getChallenge(h, signer.address);
+    expect(without.status).toBe(400);
+    expect(without.body.error).toBe("invalid_request");
+    expect((await getChallenge(h, signer.address, newPickup())).status).toBe(200);
+  });
+
   it("reserves nothing for an unverified request: challenges use up no eligibility and send nothing", async () => {
     const h = build();
     const signer = newSigner();
@@ -791,6 +800,42 @@ describe("a repeated mint request", () => {
     const acquired = await withProof(request(h.app).get("/manifest/1"), message, await signer.signMessage({ message }));
     expect(acquired.status).toBe(200);
     expect(acquired.body).toEqual(minted.body.manifest);
+  });
+
+  it("a repeat after the holder rotated gets the token id and no manifest", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    const first = await again();
+    expect(first.body.manifest.version).toBe(1);
+    // The holder rotates: the URLs the first answer carried are retired.
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${signer.address}&action=rotate`);
+    const message = challenge.body.message as string;
+    const rotated = await withProof(request(h.app).post("/manifest/1/rotate"), message, await signer.signMessage({ message }));
+    expect(rotated.status).toBe(200);
+    const repeat = await again();
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toEqual({ tokenId: "1" });
+  });
+
+  it("a repeat after the account lost entitlement and got the token back gets the token id and no manifest", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    expect((await again()).body.manifest.version).toBe(1);
+    // The token is sold, the buyer claims its pass, and the token comes back.
+    const buyer = newSigner();
+    h.chain.transfer("1", buyer.address);
+    expect((await again()).status).toBe(403);
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${buyer.address}`);
+    const message = challenge.body.message as string;
+    expect((await withProof(request(h.app).get("/manifest/1"), message, await buyer.signMessage({ message }))).status).toBe(200);
+    h.chain.transfer("1", signer.address);
+    const repeat = await again();
+    expect(repeat.status).toBe(200);
+    // No manifest, and no URLs issued on the strength of the old proof.
+    expect(repeat.body).toEqual({ tokenId: "1" });
+    expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
   });
 
   it("never refuses a repeat as challenge_expired: the wait for a mint can outlast the challenge", async () => {
