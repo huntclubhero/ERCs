@@ -193,7 +193,7 @@ export const MAX_CANCELLATIONS = 6;
 ///
 ///  It holds while these three conditions do, which this server does not
 ///  control, and the pending answer carries `delayed: true` while one of
-///  them does not, and for no other reason:
+///  them does not, and otherwise only past this number (below):
 ///   - a node answers (a read or a send that gets no answer is never read as
 ///     one; a send the node answers, "nonce too low" for example, is an
 ///     answer);
@@ -210,8 +210,12 @@ export const MAX_CANCELLATIONS = 6;
 ///  The head is read once for each step of the line and by the mint
 ///  challenge endpoint, so both endpoints say `delayed` for these from the
 ///  first step that sees them, before any cancellation.
-///  Pending that outlives this number while the chain is read can only mean
-///  that one of them does not hold, so such an answer says `delayed` too.
+///  With all three holding, the minter able to pay and the server doing its
+///  part below, pending ends inside this number, so pending that outlives it
+///  while the chain answers says `delayed` too: a condition did not hold in
+///  a way the head did not show (a block gap inside the slack), or the
+///  server did not do its part (a store that takes no writes), which is then
+///  said as `delayed` rather than not at all.
 ///
 ///  Everything else is the server's to keep, and is no condition: the
 ///  minter can pay (a send the node refuses for lack of funds is not sent,

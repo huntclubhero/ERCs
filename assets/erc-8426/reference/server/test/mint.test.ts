@@ -1021,7 +1021,7 @@ describe("pending, and how it ends", () => {
     expect(mintPendingBoundSeconds(config)).toBe(984);
   });
 
-  it("says delayed once pending outlives the documented time, which only a stated condition can make it do: here the chain stops making blocks", async () => {
+  it("says delayed once pending outlives the documented time while the chain answers: here the chain stops making blocks, and carries no block times to show it sooner", async () => {
     const h = build({ mintDepthBlocks: 12 });
     const { again } = await begin(h);
     // The mint is included, and then no block follows it.

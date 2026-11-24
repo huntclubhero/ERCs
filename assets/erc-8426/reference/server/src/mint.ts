@@ -35,10 +35,12 @@ import { requestKey, type Outcome } from "./repeatStore.js";
 ///
 ///  One rule runs through all of it: an error is never an answer. A read
 ///  that throws, from the chain or from the store, concludes nothing; after
-///  the commit the holder keeps the pending answer. Only a stated condition of
-///  the documented time that does not hold (see `mintPendingBoundSeconds` in
+///  the commit the holder keeps the pending answer. A stated condition of the
+///  documented time that does not hold (see `mintPendingBoundSeconds` in
 ///  config.ts: a node that does not answer, a chain that includes nothing,
-///  a fee above the ceiling) makes that answer say `delayed`.
+///  a fee above the ceiling) makes that answer say `delayed`, and so does
+///  pending past the documented time while the chain answers. A store that
+///  fails, and a minter that cannot pay, do not by themselves.
 export interface MintDeps {
   config: ServerConfig;
   verifier: SignatureVerifier;
@@ -707,10 +709,13 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFro
     }
   }
   const said = await node(() => chainSays(record, deps, others));
-  // The chain answered. Pending that has outlived the documented time while
-  // the chain answers can only mean a stated condition does not hold, unless
-  // the time ran out on a minter that could not pay (no condition, and no
-  // `delayed`: the time is the server's to keep).
+  // The chain answered. With every stated condition holding and the server
+  // doing its part (the store takes writes, something carries the line),
+  // pending ends inside the documented time, so pending past it says
+  // `delayed`: a condition did not hold in a way the head did not show (a
+  // gap inside the slack, for example), or the server did not do its part.
+  // Not where the time ran out on a minter that could not pay, here or at a
+  // place ahead (no condition, and no `delayed`: the time is the server's).
   const late = !aheadUnpaid && pastDocumentedTime(record, deps.config, nowMs);
   switch (said.outcome) {
     // What is kept for the nonce is dropped only once the outcome is on
