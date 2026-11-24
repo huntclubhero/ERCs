@@ -737,19 +737,31 @@ describe("the chain decides the outcome", () => {
     expect(answer.body.tokenId).toBe("1");
   });
 
-  it("answers pending, never not_owner or read_failed, while the node is behind the mint or cannot be read", async () => {
+  it("answers a fresh read that cannot be taken pending before the outcome is decided, and read_failed once it is, never not_owner", async () => {
     const h = build();
     const { again } = await begin(h);
-    settle(h);
-    await advanceLine(h.deps);
-    expect((await h.store.all())[0]?.state).toBe("minted");
-    // This node has not reached the block that holds the mint.
-    h.chain.lag = DEPTH + 2;
-    expect((await again()).body).toEqual({ pending: true });
-    h.chain.lag = 0;
+    h.chain.mine();
+    // Not decided: a node that cannot be read leaves the answer pending.
     h.chain.failReads(true);
     expect((await again()).body).toEqual({ pending: true, delayed: true });
     h.chain.failReads(false);
+    settle(h);
+    await advanceLine(h.deps);
+    expect((await h.store.all())[0]?.state).toBe("minted");
+    // Decided. This node has not reached the block that holds the mint: the
+    // read cannot be taken at a block no older than the mint's.
+    h.chain.lag = DEPTH + 2;
+    const behind = await again();
+    expect(behind.status).toBe(503);
+    expect(behind.body).toEqual({ error: "read_failed" });
+    expect(behind.headers["retry-after"]).toBeDefined();
+    h.chain.lag = 0;
+    h.chain.failReads(true);
+    const failed = await again();
+    expect(failed.status).toBe(503);
+    expect(failed.body).toEqual({ error: "read_failed" });
+    h.chain.failReads(false);
+    // The retry at the mint endpoint is the same request.
     expect((await again()).status).toBe(200);
   });
 
@@ -1136,7 +1148,7 @@ describe("a repeated mint request", () => {
     expect(captured.body).toEqual({ tokenId: "1" });
   });
 
-  it("a repeat carries no manifest once the account has acquired the token's pass through the gated manifest route", async () => {
+  it("a repeat carries no manifest once a manifest request from the account carrying an acquire proof was answered with the manifest", async () => {
     const h = build();
     const { signer, again } = await begin(h);
     settle(h);
@@ -1147,6 +1159,22 @@ describe("a repeated mint request", () => {
     const acquired = await withProof(request(h.app).get("/manifest/1"), message, await signer.signMessage({ message }));
     expect(acquired.body).toEqual(minted.body.manifest);
     expect((await again()).body).toEqual({ tokenId: "1" });
+  });
+
+  it("answers such a repeat with the token id alone and without the fresh read, inside the window, even once the token has been sold", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    expect((await again()).status).toBe(200);
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${signer.address}`);
+    const message = challenge.body.message as string;
+    expect((await withProof(request(h.app).get("/manifest/1"), message, await signer.signMessage({ message }))).status).toBe(200);
+    h.chain.transfer("1", newSigner().address);
+    // No read is taken, so a node that cannot be read changes nothing either.
+    h.chain.failReads(true);
+    const repeat = await again();
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toEqual({ tokenId: "1" });
   });
 
   it("issues nothing on a mint proof whose account acquired the pass through the gated manifest route before any mint answer carried the manifest", async () => {

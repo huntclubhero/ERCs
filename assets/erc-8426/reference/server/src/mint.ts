@@ -415,35 +415,13 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
     return idOnly;
   }
 
-  // 2. The fresh read cannot be taken yet. It follows the mint and is taken
-  //    again for every repeat, at the head the node names now, never at the
-  //    mint's own block (a node may no longer serve state that old). A head
-  //    behind the mint cannot see the token; a read that fails says nothing.
-  //    Both are pending: never `not_owner` (which says do not retry) and
-  //    never `read_failed` (whose retry is a fresh challenge, a second mint).
-  let owner: Address | null;
-  let head: bigint;
-  try {
-    head = await deps.mintChain.head();
-    if (head < record.mintBlock!) {
-      return pending();
-    }
-    owner = await deps.chain.ownerOf(config.contract, tokenId, head);
-  } catch {
-    return pending(true);
-  }
-
-  // 3. The read was taken at a block no older than the mint's and the account
-  //    is not the owner: the token has moved. The read is also the
-  //    observation that retires whatever was issued to the account.
-  if (owner === null || !isAddressEqual(owner, account)) {
-    passStore.retireOnLoss(tokenId, account, head);
-    return refusal(403, "not_owner");
-  }
-
-  // 4. The account has since acquired the token's pass, or rotated it, with
-  //    a proof of its own under Gated acquisition. From then on that is how
-  //    it reaches the pass; the mint proof carries no manifest.
+  // 2. A manifest request from the account carrying an `acquire` proof for
+  //    the token has been answered with the manifest, or the account rotated
+  //    the token's URLs with a rotate proof (which retires the URLs issued to
+  //    it). The pass store records the first against the token and the
+  //    account, which is the mint's own token. From then on a repeat carries
+  //    `tokenId` alone, inside the window too, and takes no fresh read: the
+  //    token id is public, and the pass is reached under Gated acquisition.
   if (passStore.issuedOnProof(tokenId, account)) {
     return idOnly;
   }
@@ -451,11 +429,40 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
   const last = passStore.lastIssuedTo(tokenId);
   const issuedToAccount = last !== undefined && isAddressEqual(last, account);
 
-  // 5. A repeat of a request whose manifest an answer already carried, and
+  // 3. A repeat of a request whose manifest an answer already carried, and
   //    the URLs that answer carried were retired: by the account losing
-  //    entitlement, or by another account's claim while it had.
+  //    entitlement, or by another account's claim while it had. The same
+  //    answer, again without the fresh read.
   if (record.manifestUrl !== undefined && !(issuedToAccount && passStore.getManifest(tokenId).formats.apple === record.manifestUrl)) {
     return idOnly;
+  }
+
+  // 4. The fresh read cannot be taken. It follows the mint and is taken
+  //    again for every repeat, at the head the node names now, never at the
+  //    mint's own block (a node may no longer serve state that old). A head
+  //    behind the mint cannot see the token; a read that fails says nothing.
+  //    This server answers only once the outcome is decided, so both are
+  //    `read_failed`, never `not_owner` (which says do not retry). At the
+  //    mint endpoint the retry of `read_failed` is the same request, which
+  //    sends no second mint.
+  let owner: Address | null;
+  let head: bigint;
+  try {
+    head = await deps.mintChain.head();
+    if (head < record.mintBlock!) {
+      return refusal(503, "read_failed");
+    }
+    owner = await deps.chain.ownerOf(config.contract, tokenId, head);
+  } catch {
+    return refusal(503, "read_failed");
+  }
+
+  // 5. The read was taken at a block no older than the mint's and the account
+  //    is not the owner: the token has moved. The read is also the
+  //    observation that retires whatever was issued to the account.
+  if (owner === null || !isAddressEqual(owner, account)) {
+    passStore.retireOnLoss(tokenId, account, head);
+    return refusal(403, "not_owner");
   }
 
   // 6. The answer carries the manifest. It is the account's first claim of
