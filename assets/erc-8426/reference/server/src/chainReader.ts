@@ -21,8 +21,11 @@ export interface ChainReader {
   /// The newest block the node has; never a `safe` or `finalized` block. A
   ///  reader that offers it lets a pass be dated with the block of the read
   ///  that admitted its account, and lets a later read say whether it is
-  ///  older than that (see `readOwner`). A reader without it still gives the
-  ///  fresh read; it only cannot date it.
+  ///  older than that (see `readOwner`). Gated acquisition requires the
+  ///  issuer to keep that block, so a gated deployment uses a reader that
+  ///  offers it, as `publicClientChainReader` does. A reader without it still
+  ///  gives the fresh read and cannot date it: what it issues holds no block,
+  ///  and a claim by another account is then served rather than compared.
   head?(): Promise<bigint>;
 }
 

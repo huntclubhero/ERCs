@@ -48,11 +48,15 @@ export interface PassStore {
   resolveActionCapability(token: string): ActionBinding | null;
   /// Rotate every capability for the token (download and action links alike)
   ///  because a transfer was observed, whether by a transfer watcher or at the
-  ///  new owner's first claim. Acquisition URLs "MUST rotate upon the
-  ///  implementation observing a transfer or upon the new owner's first claim".
+  ///  new owner's first claim. The Pass Issuer "MUST rotate acquisition URLs
+  ///  upon observing a transfer that leaves the previous owner no longer
+  ///  entitled, or upon the new owner's first claim where that claim finds the
+  ///  previous owner no longer entitled under the test Gated acquisition
+  ///  states, whichever comes first" (Acquisition URLs).
   rotateOnTransfer(tokenId: string): PassManifest;
-  /// The same rotation on the owner's explicit request ("Implementations
-  ///  SHOULD rotate acquisition URLs on explicit owner request"). Different
+  /// The same rotation on explicit request of the account the URLs were
+  ///  issued to, which under bare `ownerOf` is the owner ("in the capability
+  ///  configuration ... it MUST"). Different
   ///  trigger, same effect: a link that leaked while ownership was unchanged,
   ///  the case rotation on transfer cannot reach, stops resolving.
   rotateOnOwnerRequest(tokenId: string): PassManifest;

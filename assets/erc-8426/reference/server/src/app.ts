@@ -79,8 +79,14 @@ async function entitlementTag(deps: AppDeps, tokenId: string): Promise<string> {
 ///  unless the read is older than the pass (see `retireOnLoss`).
 ///
 ///  This is the only way this server learns of a loss: it takes no transfer
-///  events. A server that does must never let what it learns from a transfer
-///  retire URLs issued on a read at or after that transfer's block.
+///  events. A server that does keeps, for each account, the block of the read
+///  on which it issued that account's URLs: a transfer at or before that
+///  block retires nothing, and a transfer out of the account at a later block
+///  that left it no longer entitled at the transfer's block retires its URLs,
+///  even where a later read finds it entitled again. Under bare `ownerOf`
+///  every transfer out does that; under an extension, or the ERC-1155
+///  binding's balance, a read at the transfer's block decides, and where that
+///  read cannot be taken the transfer retires nothing.
 function observe(passStore: PassStore, tokenId: string, result: AuthorizeResult): void {
   if (result.account === undefined || result.block === undefined) {
     return;
