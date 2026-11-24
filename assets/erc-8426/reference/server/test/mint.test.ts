@@ -569,6 +569,54 @@ describe("the pickup value", () => {
     expect((await present(h.app, proof, pickup)).status).toBe(202);
   });
 
+  it("fixes the pickup value at the first presentation that verifies, even when a read after it failed and nothing was committed", async () => {
+    const h = build();
+    const mine = newPickup();
+    const proof = await signMint(h, newSigner(), mine, false);
+    // The holder's presentation verifies; the gas estimate then gets no answer.
+    h.chain.failReads(true);
+    const holder = await present(h.app, proof, mine);
+    expect([holder.status, holder.body]).toEqual([503, { error: "read_failed" }]);
+    h.chain.failReads(false);
+    // Whoever else holds the signed proof, with another value, gets nothing.
+    const copy = await present(h.app, proof, newPickup());
+    expect([copy.status, copy.body]).toEqual([400, { error: "invalid_request" }]);
+    expect(await h.store.all()).toHaveLength(0);
+    // The holder's own value goes on, and the mint is the holder's.
+    expect((await present(h.app, proof, mine)).status).toBe(202);
+    settle(h);
+    expect((await present(h.app, proof, mine)).status).toBe(200);
+  });
+
+  it("answers a verified presentation that met read_failed, sent again after the challenge expired, as the same request: never challenge_expired or nonce_invalid inside the repeat window", async () => {
+    const h = build();
+    const pickup = newPickup();
+    const proof = await signMint(h, newSigner(), pickup);
+    h.clock.advance(seconds(h.config.challengeTtlSeconds - 50));
+    h.chain.failReads(true);
+    expect((await present(h.app, proof, pickup)).status).toBe(503);
+    h.chain.failReads(false);
+    // Past the challenge's expiration and past the nonce's own lifetime, and
+    // inside the repeat window counted from that answer: the same request.
+    h.clock.advance(seconds(h.config.nonceTtlSeconds - 10));
+    expect((await present(h.app, proof, pickup)).status).toBe(202);
+    expect(h.chain.mintsSent()).toHaveLength(1);
+  });
+
+  it("still refuses an expired proof that never verified, and one whose window after its read_failed answer has run out", async () => {
+    const h = build();
+    const pickup = newPickup();
+    const proof = await signMint(h, newSigner(), pickup);
+    h.chain.failReads(true);
+    expect((await present(h.app, proof, pickup)).status).toBe(503);
+    h.chain.failReads(false);
+    h.clock.advance(seconds(h.config.mintRepeatWindowSeconds + 1));
+    const late = await present(h.app, proof, pickup);
+    expect(late.status).toBe(401);
+    expect(["challenge_expired", "nonce_invalid"]).toContain(late.body.error);
+    expect(h.chain.sends).toHaveLength(0);
+  });
+
   it("gives a Client that aborts and retries with the same proof and pickup value the same result, and gives a copy of the proof without the value nothing that opens the pass", async () => {
     const h = build();
     const { proof, first, again } = await begin(h);

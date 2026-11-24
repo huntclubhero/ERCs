@@ -313,14 +313,23 @@ async function firstPresentation(
 ): Promise<Outcome | MintRecord> {
   const { config, mintChain } = deps;
   const pickupHash = pickupHashOf(input.pickup);
+  const messageDigest = requestKey(input.message);
+  const windowMs = config.mintRepeatWindowSeconds * 1000;
 
-  // "A proof whose challenge was issued with a hash MUST be refused as
-  // `invalid_request`, before its nonce is spent and without a mint, at every
-  // presentation that does not carry the matching value."
+  // "Where a hash was sent, the Pass Issuer MUST refuse as `invalid_request`,
+  // whenever it arrives, before the nonce is spent and without a mint, every
+  // presentation that does not carry the matching value." Where none was
+  // sent, the hash on the challenge is the one the first presentation that
+  // verified carried (below), and is refused against in the same way.
   if (issued.pickupHash !== undefined && issued.pickupHash !== pickupHash) {
     return refusal(400, "invalid_request");
   }
-  if (proof.expirationTime === undefined || proof.expirationTime.getTime() <= nowMs) {
+  // A presentation of this message that verified and was answered
+  // `read_failed` before any commit is a request the holder retries as the
+  // same request. Inside the repeat window after that answer it is not
+  // refused as `challenge_expired` (Repeats): its proof stays good.
+  const resent = issued.verified !== undefined && issued.verified.messageDigest === messageDigest && nowMs - issued.verified.atMs < windowMs;
+  if (!resent && (proof.expirationTime === undefined || proof.expirationTime.getTime() <= nowMs)) {
     return refusal(401, "challenge_expired");
   }
   // The claimed account is checked against the one stored with the nonce.
@@ -330,6 +339,20 @@ async function firstPresentation(
   const signature = await checkSignature(deps, proof.account, input.message, input.signature);
   if (signature !== "valid") {
     return signature === "invalid" ? refusal(401, "signature_invalid") : refusal(503, "read_failed");
+  }
+
+  // The presentation verified. Before any read that can fail, its pickup
+  // value goes onto the challenge where none was sent ("the value of the
+  // first presentation that verifies is the proof's pickup value"), and the
+  // challenge records that this message verified, kept known for the repeat
+  // window. Two presentations racing here: the store keeps the first value.
+  const stands = await deps.mintStore.verified(proof.nonce, { pickupHash, messageDigest }, nowMs, nowMs + windowMs);
+  if (!stands) {
+    // Spent a moment ago: by this proof's own commit, from another worker.
+    return (await deps.mintStore.get(proof.nonce)) ?? refusal(401, "nonce_invalid");
+  }
+  if (stands.pickupHash !== pickupHash) {
+    return refusal(400, "invalid_request");
   }
 
   // Eligibility, by the server's own rule. Before the mint there is no owner
@@ -362,7 +385,7 @@ async function firstPresentation(
   return deps.mintStore.commit({
     nonce: proof.nonce,
     account: issued.account,
-    messageDigest: requestKey(input.message),
+    messageDigest,
     proofDigest: requestKey(input.message, input.signature),
     pickupHash,
     nowMs,

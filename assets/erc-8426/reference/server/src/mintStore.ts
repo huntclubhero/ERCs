@@ -41,11 +41,19 @@ import { getAddress, type Address, type Hex } from "viem";
 export interface IssuedMintChallenge {
   /// The claimed account. The mint goes to this account and no other.
   account: Address;
-  /// The hash of the Client's pickup value, where it sent one.
+  /// The hash of the Client's pickup value, where it sent one. Where it sent
+  ///  none, the hash of the value of the first presentation that verifies,
+  ///  written onto the challenge before anything that can fail (`verified`).
   pickupHash?: string;
   /// When the nonce stops being known (as in nonceStore.ts, a little after
-  ///  the challenge itself expires).
+  ///  the challenge itself expires, and kept for the repeat window after a
+  ///  verified presentation was answered without a commit).
   expiresAtMs: number;
+  /// A presentation of this message verified, and was answered before any
+  ///  commit (a read it needed could not be taken: `read_failed`). Sent
+  ///  again inside the repeat window counted from `atMs`, it is the same
+  ///  request, and its challenge is not judged expired again.
+  verified?: { messageDigest: string; atMs: number };
 }
 
 /// Where a verified mint proof stands.
@@ -138,6 +146,14 @@ export interface MintStore {
   /// The challenge issued under this nonce, while the nonce has neither
   ///  expired nor been spent by `commit`. Looking does not spend it.
   challenge(nonce: string, nowMs: number): Promise<IssuedMintChallenge | undefined>;
+  /// Write onto an unspent challenge what a presentation that verified
+  ///  carried: the hash of its pickup value where the challenge holds none
+  ///  (the first presentation that verifies sets it, and no later one
+  ///  changes it), and that this message verified, at `nowMs`. The nonce is
+  ///  kept known until at least `keepUntilMs`. Conditional and atomic, like
+  ///  every write here. Returns the challenge as it stands after the write,
+  ///  or undefined where the nonce is no longer unspent.
+  verified(nonce: string, mark: { pickupHash: string; messageDigest: string }, nowMs: number, keepUntilMs: number): Promise<IssuedMintChallenge | undefined>;
   /// The atomic step. Returns the record that stands for the nonce after it:
   ///  the one just written, or the one another presentation wrote first.
   commit(input: CommitInput): Promise<MintRecord>;
@@ -201,6 +217,24 @@ export function createMintStore(): MintStore {
         return undefined;
       }
       return issued;
+    },
+
+    async verified(nonce, mark, nowMs, keepUntilMs) {
+      const issued = challenges.get(nonce);
+      if (!issued || nowMs >= issued.expiresAtMs) {
+        return undefined;
+      }
+      const stands: IssuedMintChallenge = {
+        ...issued,
+        pickupHash: issued.pickupHash ?? mark.pickupHash,
+        expiresAtMs: Math.max(issued.expiresAtMs, keepUntilMs),
+        verified:
+          issued.verified === undefined || issued.verified.messageDigest === mark.messageDigest
+            ? { messageDigest: mark.messageDigest, atMs: nowMs }
+            : issued.verified,
+      };
+      challenges.set(nonce, stands);
+      return { ...stands };
     },
 
     async commit(input) {
