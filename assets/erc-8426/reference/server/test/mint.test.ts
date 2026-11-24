@@ -1176,8 +1176,11 @@ describe("pending, and how it ends", () => {
     const h = build();
     h.store.throwCommits = 1;
     const { first, again } = await begin(h);
-    // The request died. Nothing was recorded, so nothing was spent.
-    expect(first.status).toBe(500);
+    // The write failed. Nothing was recorded, so nothing was spent: the
+    // answer is read_failed, as JSON with Retry-After, and never a page.
+    expect([first.status, first.body]).toEqual([503, { error: "read_failed" }]);
+    expect(first.headers["content-type"]).toMatch(/^application\/json/);
+    expect(first.headers["retry-after"]).toBeDefined();
     expect(h.chain.sends).toHaveLength(0);
     expect((await again()).status).toBe(202);
     settle(h);
@@ -1185,6 +1188,23 @@ describe("pending, and how it ends", () => {
     expect(answer.status).toBe(200);
     expect(answer.body.tokenId).toBe("1");
     expect(h.chain.mintsSent()).toHaveLength(1);
+  });
+  it("answers a store read that throws at either mint endpoint as read_failed, JSON with Retry-After, never an error page", async () => {
+    const h = build();
+    const signer = newSigner();
+    h.store.throwReads = 1;
+    const challenge = await getChallenge(h, signer.address);
+    expect([challenge.status, challenge.body]).toEqual([503, { error: "read_failed" }]);
+    expect(challenge.headers["content-type"]).toMatch(/^application\/json/);
+    expect(challenge.headers["retry-after"]).toBeDefined();
+    const pickup = newPickup();
+    const proof = await signMint(h, signer, pickup);
+    h.store.throwReads = 1;
+    const mint = await present(h.app, proof, pickup);
+    expect([mint.status, mint.body]).toEqual([503, { error: "read_failed" }]);
+    expect(mint.headers["retry-after"]).toBeDefined();
+    // Nothing was spent: the same request goes on.
+    expect((await present(h.app, proof, pickup)).status).toBe(202);
   });
 });
 

@@ -333,6 +333,8 @@ export class FakeMintChain implements MintChain, ChainReader {
 ///     life of the store, throws, and no other does.
 ///   - `silentUpdates`: every update answers "nothing written" and writes
 ///     nothing.
+///   - `throwReads`: the next so many reads of the records (`get`,
+///     `byAccount`) throw.
 ///
 ///  `refusedUpdates` counts every update answered "nothing written", silent or
 ///  honest. A caller that puts the same refused write again and again is cut
@@ -343,6 +345,7 @@ export interface FlakyMintStore extends MintStore {
   throwUpdates: number;
   throwOnUpdate: number;
   silentUpdates: boolean;
+  throwReads: number;
   refusedUpdates: number;
   commits: CommitInput[];
   all(): Promise<MintRecord[]>;
@@ -358,6 +361,7 @@ export function flaky(inner: MintStore): FlakyMintStore {
     throwUpdates: 0,
     throwOnUpdate: 0,
     silentUpdates: false,
+    throwReads: 0,
     refusedUpdates: 0,
     commits: [],
     async commit(input) {
@@ -388,6 +392,20 @@ export function flaky(inner: MintStore): FlakyMintStore {
         }
       }
       return written;
+    },
+    async get(nonce) {
+      if (store.throwReads > 0) {
+        store.throwReads -= 1;
+        throw new Error("store unavailable");
+      }
+      return inner.get(nonce);
+    },
+    async byAccount(account) {
+      if (store.throwReads > 0) {
+        store.throwReads -= 1;
+        throw new Error("store unavailable");
+      }
+      return inner.byAccount(account);
     },
     async all() {
       const records: MintRecord[] = [];

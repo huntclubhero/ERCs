@@ -543,6 +543,20 @@ export function createApp(deps: AppDeps): Express {
       }
       refuse(res, outcome.status, outcome.status === 401 ? { ...outcome.body, challenge: mintChallengeUrl } : outcome.body);
     };
+    // A read or a write of the mint store that throws concludes nothing, as a
+    // chain read that throws concludes nothing: the answer is `read_failed`
+    // (503, Retry-After, JSON as every answer of the two endpoints), and the
+    // retry is the same request. Where the throw comes before the commit,
+    // nothing is spent; after it, the record stands and the retry is a repeat.
+    const answering = async (res: Response, outcome: () => Promise<Outcome>): Promise<void> => {
+      let answered: Outcome;
+      try {
+        answered = await outcome();
+      } catch {
+        answered = { status: 503, body: { error: "read_failed" } };
+      }
+      answer(res, answered);
+    };
 
     // GET /mint/challenge?address=<account>&pickupHash=<hash>: the mint
     // challenge endpoint. It issues a mint challenge for the claimed account,
@@ -562,7 +576,7 @@ export function createApp(deps: AppDeps): Express {
           res.status(400).json({ error: "invalid_request" });
           return;
         }
-        answer(res, await mintChallenge({ account, pickupHash }, mintDeps));
+        await answering(res, () => mintChallenge({ account, pickupHash }, mintDeps));
       }),
     );
 
@@ -588,7 +602,8 @@ export function createApp(deps: AppDeps): Express {
         }
         const message = Buffer.from(proof.encoded, "base64url").toString("utf8");
         const pickup = req.get("wallet-pass-pickup") ?? "";
-        answer(res, await mintRequest({ message, signature: proof.signature, pickup }, mintDeps));
+        const signature = proof.signature;
+        await answering(res, () => mintRequest({ message, signature, pickup }, mintDeps));
       }),
     );
   }
