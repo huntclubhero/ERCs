@@ -282,11 +282,13 @@ export function publicClientMintChain(
   chainId: number,
   feeCeiling: bigint = parseGwei(String(defaultConfig().mintFeeCeilingGwei)),
   logRangeBlocks = 1_000n,
-): MintChain & { feesHeld(): number } {
+  feeNoncesHeld = MAX_FEE_NONCES_HELD,
+): MintChain & { feesHeld(): number; feeNoncesLimit(): number } {
   // The highest fee and tip this process has signed at each transaction
   // nonce. The record carries the same (`floor`), which is what counts after
   // a restart. An entry goes once its nonce is decided (`settled`), and the
-  // map never holds more than MAX_FEE_NONCES_HELD nonces.
+  // map never holds more than `feeNoncesHeld` nonces (MAX_FEE_NONCES_HELD
+  // unless given).
   const signedAt = new Map<bigint, Fees>();
   const lower = (a: bigint, b: bigint) => (a < b ? a : b);
   const higher = (a: bigint, b: bigint) => (a > b ? a : b);
@@ -323,7 +325,7 @@ export function publicClientMintChain(
     const fees = { maxFeePerGas, maxPriorityFeePerGas };
     const held = signedAt.get(tx.nonce);
     signedAt.set(tx.nonce, held ? { maxFeePerGas: higher(held.maxFeePerGas, maxFeePerGas), maxPriorityFeePerGas: higher(held.maxPriorityFeePerGas, maxPriorityFeePerGas) } : fees);
-    while (signedAt.size > MAX_FEE_NONCES_HELD) {
+    while (signedAt.size > feeNoncesHeld) {
       let oldest = tx.nonce;
       for (const nonce of signedAt.keys()) {
         oldest = nonce < oldest ? nonce : oldest;
@@ -343,6 +345,11 @@ export function publicClientMintChain(
     /// How many nonces' fees are kept in process (for the tests).
     feesHeld() {
       return signedAt.size;
+    },
+
+    /// The most nonces whose fees are kept in process (for the tests).
+    feeNoncesLimit() {
+      return feeNoncesHeld;
     },
 
     head() {

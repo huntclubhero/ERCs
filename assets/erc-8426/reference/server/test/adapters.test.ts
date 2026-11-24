@@ -225,10 +225,16 @@ describe("the production mint chain: a later transaction at a nonce outbids what
     expect(chain.feesHeld()).toBe(0);
     // Nonces never reported decided (a restart lost them) are bounded too:
     // the oldest are dropped first, and the record still carries their fees.
-    for (let nonce = 0n; nonce < BigInt(MAX_FEE_NONCES_HELD) + 50n; nonce += 1n) {
-      await chain.signMint(holder.address, nonce, 100_000n);
+    // The bound is the chain's own parameter, MAX_FEE_NONCES_HELD unless
+    // given; a small one here keeps the test to a few dozen signatures, so
+    // it is fast and never at the mercy of a loaded machine's timeout.
+    expect(chain.feeNoncesLimit()).toBe(MAX_FEE_NONCES_HELD);
+    const bounded = publicClientMintChain(clientWithBaseFee({ base: parseGwei("2") }), minter, CONTRACT, 1, parseGwei("200"), 1_000n, 8);
+    for (let nonce = 0n; nonce < 8n + 50n; nonce += 1n) {
+      await bounded.signMint(holder.address, nonce, 100_000n);
+      expect(bounded.feesHeld()).toBe(Math.min(Number(nonce) + 1, 8));
     }
-    expect(chain.feesHeld()).toBe(MAX_FEE_NONCES_HELD);
+    expect([bounded.feeNoncesLimit(), bounded.feesHeld()]).toEqual([8, 8]);
   });
 
   it("takes the floor from what the record says was signed, so a restarted server still outbids, and never goes over the ceiling", async () => {
