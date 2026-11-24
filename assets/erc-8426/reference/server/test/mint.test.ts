@@ -1510,6 +1510,52 @@ describe("a repeated mint request", () => {
     expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
   });
 
+  it("a repeat carries the token id alone once the URLs the mint answer issued were retired, even where that answer could not write what it carried", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    // The answer issues URLs to the account, and the write of what it
+    // carried fails: the answer waits.
+    const update = h.store.update;
+    h.store.update = async (nonce, version, patch) => {
+      if ("manifestUrl" in patch) {
+        throw new Error("store unavailable");
+      }
+      return update(nonce, version, patch);
+    };
+    expect((await again()).body).toEqual({ pending: true });
+    expect(h.passStore.lastIssuedTo("1")).toBe(signer.address);
+    h.store.update = update;
+    // The token is sold, the buyer claims (which retires the account's URLs),
+    // and the token comes back.
+    const buyer = newSigner();
+    h.chain.transfer("1", buyer.address);
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${buyer.address}`);
+    const message = challenge.body.message as string;
+    expect((await withProof(request(h.app).get("/manifest/1"), message, await buyer.signMessage({ message }))).status).toBe(200);
+    h.chain.transfer("1", signer.address);
+    const repeat = await again();
+    expect(repeat.body).toEqual({ tokenId: "1" });
+    expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+  });
+
+  it("issues no URLs for the mint answer until the record says it is issuing them: a store that cannot take that write leaves nothing issued", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    const update = h.store.update;
+    h.store.update = async (nonce, version, patch) => {
+      if ("manifestIssued" in patch) {
+        throw new Error("store unavailable");
+      }
+      return update(nonce, version, patch);
+    };
+    expect((await again()).body).toEqual({ pending: true });
+    expect(h.passStore.lastIssuedTo("1")).toBeUndefined();
+    h.store.update = update;
+    expect(Object.keys((await again()).body).sort()).toEqual(["manifest", "tokenId"]);
+  });
+
   it("answers as a repeat the same message and pickup value under another signature that verifies for the claimed account", async () => {
     // A contract account: two different signatures validate, a third does not.
     const good = new Set(["0x01", "0x02"]);
@@ -1557,8 +1603,9 @@ describe("a repeated mint request", () => {
 
 describe("what an independent review found", () => {
   it("a store write that fails at any point after the mint was sent only delays the answer: the next presentation gets the manifest", async () => {
-    // The updates of one mint, in order: the hash before the send, the time a
-    // node took it, the outcome, and what the first manifest answer carried.
+    // The updates of one mint, in order: the hash before the send, the
+    // outcome, that the answer issues URLs (before any is issued), and what
+    // the first manifest answer carried.
     for (const failing of [1, 2, 3, 4]) {
       const h = build();
       h.store.throwOnUpdate = failing;

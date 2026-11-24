@@ -122,6 +122,10 @@ export interface MintRecord {
   ///  (`delayed`), and whether a send at its nonce was refused for lack of
   ///  funds (`unpaid`). Written by mint.ts only where it changed.
   verdict?: { delayed: boolean; unpaid?: true; atMs: number };
+  /// An answer of this record issues acquisition URLs to the account: written
+  ///  before any is issued, so a repeat can tell they were retired even where
+  ///  `manifestUrl` could not be written.
+  manifestIssued?: true;
   /// An acquisition URL the first answer that carried the manifest carried.
   ///  A repeat receives the manifest again only while it is still current.
   manifestUrl?: string;

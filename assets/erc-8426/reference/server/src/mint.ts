@@ -487,11 +487,18 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
   const last = passStore.lastIssuedTo(tokenId);
   const issuedToAccount = last !== undefined && isAddressEqual(last, account);
 
-  // 3. A repeat of a request whose manifest an answer already carried, and
-  //    the URLs that answer carried were retired: by the account losing
-  //    entitlement, or by another account's claim while it had. The same
-  //    answer, again without the fresh read.
-  if (record.manifestUrl !== undefined && !(issuedToAccount && passStore.getManifest(tokenId).formats.apple === record.manifestUrl)) {
+  // 3. A repeat of a request whose answer issued URLs to the account (the
+  //    record says so before any is issued), and those URLs were retired: by
+  //    the account losing entitlement, or by another account's claim while
+  //    it had. The account no longer holds the token's current URLs, or holds
+  //    others than the ones the answer carried. The same answer, again
+  //    without the fresh read. Where that answer could not write what it
+  //    carried, the account still holding the current URLs is what says they
+  //    are the ones it issued.
+  if (
+    record.manifestIssued === true &&
+    !(issuedToAccount && (record.manifestUrl === undefined || passStore.getManifest(tokenId).formats.apple === record.manifestUrl))
+  ) {
     return idOnly;
   }
 
@@ -536,6 +543,20 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
   const held = passStore.datedAt(tokenId);
   if (last !== undefined && !issuedToAccount && held !== undefined && head < held) {
     return refusal(503, "read_failed");
+  }
+  // The record says the answer issues URLs to the account before any is
+  // issued, so that a retirement of them is seen at step 3 even where what
+  // the answer carried cannot be written after it. A store that cannot take
+  // this write leaves nothing issued, and the answer waits.
+  if (record.manifestIssued !== true) {
+    try {
+      if (!(await deps.mintStore.update(record.nonce, record.version, { manifestIssued: true }))) {
+        return pending();
+      }
+    } catch {
+      return pending();
+    }
+    record = { ...record, manifestIssued: true, version: record.version + 1 };
   }
   let manifest: PassManifest;
   if (issuedToAccount) {
