@@ -3,6 +3,7 @@ import {
   ContractFunctionRevertedError,
   encodeFunctionData,
   getAddress,
+  InsufficientFundsError,
   keccak256,
   TransactionReceiptNotFoundError,
   type Address,
@@ -67,11 +68,24 @@ export interface MintChain {
   ///  it; each one offers a higher fee than the last. Sends nothing.
   signCancel(txNonce: bigint, attempt: number): Promise<SignedTransaction>;
   /// Hand the signed bytes to the node. Sending bytes the node already has is
-  ///  harmless; a throw means it is not known whether a node took them.
+  ///  harmless. Throws `SendRefused` when the node definitely did not take
+  ///  them; any other throw means it is not known whether a node took them.
   send(raw: Hex): Promise<void>;
   /// The outcome of the transaction with this hash, or null while it is not
-  ///  mined.
+  ///  mined. Null is an answer: the node was asked and has no receipt. A read
+  ///  that could not be taken throws, and is never reported as null.
   receipt(hash: Hex): Promise<MintReceipt | null>;
+}
+
+/// Thrown by `send` when the node definitely refused the transaction, for
+///  example because the minter cannot pay for it. Nothing was sent: the mint
+///  is not on its way, so no clock runs toward its cancellation, and the
+///  same bytes are handed over again once the minter can send.
+export class SendRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SendRefused";
+  }
 }
 
 /// topic0 of ERC-721 `Transfer(address,address,uint256)`.
@@ -182,7 +196,14 @@ export function publicClientMintChain(client: PublicClient, account: LocalAccoun
     },
 
     async send(raw) {
-      await client.sendRawTransaction({ serializedTransaction: raw });
+      try {
+        await client.sendRawTransaction({ serializedTransaction: raw });
+      } catch (error) {
+        if (error instanceof BaseError && error.walk((e) => e instanceof InsufficientFundsError)) {
+          throw new SendRefused("the minter cannot pay for the transaction");
+        }
+        throw error;
+      }
     },
 
     async receipt(hash) {

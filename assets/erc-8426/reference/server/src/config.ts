@@ -90,14 +90,16 @@ export interface ServerConfig {
   mintDepthBlocks: number;
 
   /// The documented time after which pending is ended: a mint that has not
-  ///  been mined this long after its record was written has its transaction
+  ///  been mined this long after a node first took it has its transaction
   ///  nonce used up by a cancellation, sent again at a higher fee each time
   ///  this many seconds pass. Pending then ends once the cancellation (or the
   ///  mint, whichever the chain takes) is `mintDepthBlocks` deep.
   ///
-  ///  The time holds on two conditions. Something advances the line: a
-  ///  request, or the timer in server.ts. And the chain includes a
-  ///  cancellation at one of the fees offered (six, each above the last).
+  ///  The time holds on three conditions. The minter can pay: a send the
+  ///  node refuses is not sent, and no time is counted until one is taken.
+  ///  Something advances the line: a request, or the timer in server.ts. And
+  ///  the chain includes a cancellation at one of the fees offered (six, each
+  ///  above the last).
   ///  Where they do not hold, the mint stays pending, and counted, until an
   ///  operator uses the transaction nonce up by hand.
   mintCancelAfterSeconds: number;

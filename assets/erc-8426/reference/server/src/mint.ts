@@ -5,7 +5,7 @@ import type { ServerConfig } from "./config.js";
 import type { SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassStore } from "./passStore.js";
-import { mintedTokenId, type MintChain } from "./mintChain.js";
+import { mintedTokenId, SendRefused, type MintChain } from "./mintChain.js";
 import { countsAsMint, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
@@ -436,11 +436,18 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
     return;
   }
 
-  // Nothing sent at this nonce is mined. Sign what is due and has not been
-  // signed yet: the mint itself, or, once the documented time has passed, a
+  // Nothing sent at this nonce is mined, and that is known: every receipt
+  // read above answered. (A read that throws leaves this function by the
+  // throw. An error is never an answer, so it is never read as "no receipt",
+  // and nothing below is concluded from it.)
+  //
+  // Sign what is due and has not been signed yet: the mint itself, or, once
+  // the documented time has passed since a node first took it, a
   // cancellation, and another at a higher fee each time it passes again.
   const cancelled = record.sent.filter((s) => s.kind === "cancel").length;
-  const due = Math.min(MAX_CANCELLATIONS, Math.floor((nowMs - record.createdAtMs) / (config.mintCancelAfterSeconds * 1000)));
+  const waited = record.sentAtMs === undefined ? 0 : nowMs - record.sentAtMs;
+  const due = Math.min(MAX_CANCELLATIONS, Math.floor(waited / (config.mintCancelAfterSeconds * 1000)));
+  let version = record.version;
   let next: SentTransaction | undefined;
   if (cancelled < due) {
     next = { kind: "cancel", ...(await chain.signCancel(txNonce, cancelled)) };
@@ -450,16 +457,29 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
   if (next) {
     // "It MUST record the hash of everything it sends at that transaction
     // nonce, each before it is sent."
-    if (!(await store.update(record.nonce, record.version, { sent: [...record.sent, next] }))) {
+    if (!(await store.update(record.nonce, version, { sent: [...record.sent, next] }))) {
       return;
     }
-    await chain.send(next.raw);
+    version += 1;
+  }
+  // Hand over the newest thing on record: what was just signed, or, since a
+  // node can forget a transaction it accepted, what was sent before.
+  const newest = next ?? record.sent[record.sent.length - 1];
+  if (!newest) {
     return;
   }
-  // Nothing new to sign. A node can forget a transaction it accepted, so the
-  // newest thing on record is handed over again.
-  const newest = record.sent[record.sent.length - 1];
-  if (newest) {
+  try {
     await chain.send(newest.raw);
+  } catch (error) {
+    // A send the node definitely refused is not "sent". The mint is not on a
+    // clock toward cancellation; the holder keeps the pending answer, and
+    // the same mint goes out for the same proof when the minter can send.
+    if (error instanceof SendRefused) {
+      return;
+    }
+    // Otherwise a node may have taken it, and the clock has to run.
+  }
+  if (record.sentAtMs === undefined) {
+    await store.update(record.nonce, version, { sentAtMs: nowMs });
   }
 }

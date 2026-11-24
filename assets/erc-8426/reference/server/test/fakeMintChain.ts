@@ -1,7 +1,7 @@
 import { getAddress, keccak256, toHex, type Address, type Hex } from "viem";
 
 import type { ChainReader } from "../src/chainReader.js";
-import type { MintChain, MintReceipt, SignedTransaction } from "../src/mintChain.js";
+import { SendRefused, type MintChain, type MintReceipt, type SignedTransaction } from "../src/mintChain.js";
 import type { CommitInput, MintRecord, MintStore } from "../src/mintStore.js";
 
 /// A chain small enough to read in one sitting, standing in for a node behind
@@ -21,6 +21,9 @@ import type { CommitInput, MintRecord, MintStore } from "../src/mintStore.js";
 ///   - `lag`: the node answers this many blocks behind the head.
 ///   - `keepState`: the node answers state reads only this many blocks back.
 ///   - `failReads(true)`: every call throws.
+///   - `failReceipts`: only the receipt read throws.
+///   - `refuseSends`: the node definitely refuses every transaction (the
+///     minter cannot pay).
 ///   - `mintFromElsewhere`, `useMinterNonce`, `transfer`: things that happen
 ///     on the chain outside this server's record.
 
@@ -60,6 +63,8 @@ export class FakeMintChain implements MintChain, ChainReader {
   holdMints = false;
   revertMints = false;
   soldOut = false;
+  failReceipts = false;
+  refuseSends = false;
   lag = 0;
   keepState = Number.MAX_SAFE_INTEGER;
   /// Every transaction handed to `send`, in order, repeats included.
@@ -111,6 +116,9 @@ export class FakeMintChain implements MintChain, ChainReader {
   async send(raw: Hex): Promise<void> {
     this.nodeHead();
     const tx = this.decode(raw);
+    if (this.refuseSends) {
+      throw new SendRefused("insufficient funds for gas * price + value");
+    }
     this.sends.push(tx);
     await this.onSend?.(tx.hash);
     const consumed = this.replay(this.realHead()).counts.get(tx.from) ?? 0n;
@@ -124,6 +132,9 @@ export class FakeMintChain implements MintChain, ChainReader {
   }
 
   async receipt(hash: Hex): Promise<MintReceipt | null> {
+    if (this.failReceipts) {
+      throw new Error("receipt read failed");
+    }
     return this.replay(this.nodeHead()).receipts.get(hash) ?? null;
   }
 

@@ -510,6 +510,24 @@ describe("the chain decides the outcome", () => {
     expect(h.chain.mintsSent()).toHaveLength(1);
   });
 
+  it("never takes an error for an answer: a receipt read that throws is unknown, not \"no receipt\", and concludes nothing", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    // The mint is in and deep enough, and the node cannot be asked about it.
+    h.chain.failReceipts = true;
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 3));
+    const unknown = await again();
+    expect(unknown.status).toBe(202);
+    expect(unknown.body).toEqual({ pending: true });
+    // "No receipt" would have meant "not mined", and a cancellation by now.
+    expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
+    h.chain.failReceipts = false;
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenId).toBe("1");
+  });
+
   it("reads contract state at the head, never at the mint's own old block", async () => {
     const h = build();
     // A hosted node: it answers state reads only a few blocks back.
@@ -669,6 +687,28 @@ describe("pending, and how it ends", () => {
     expect(answer.status).toBe(200);
     expect(answer.body.tokenId).toBe("1");
     expect((await h.store.all()).map((r) => r.state)).toEqual(["not_minted", "minted"]);
+  });
+
+  it("does not count a send the node refused as sent: no clock runs toward cancellation, and the mint goes out for the same proof when the minter can send", async () => {
+    const h = build();
+    // The minter has run out of funds: the node refuses the transaction.
+    h.chain.refuseSends = true;
+    const { first, again } = await begin(h);
+    expect(first.status).toBe(202);
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 10));
+    // Long past the documented time, the holder is still told pending, and
+    // nothing has been cancelled, because nothing was ever on its way.
+    expect((await again()).body).toEqual({ pending: true });
+    expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
+    expect(h.chain.sends).toHaveLength(0);
+    // The minter is funded again: the same mint goes out.
+    h.chain.refuseSends = false;
+    expect((await again()).status).toBe(202);
+    settle(h);
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenId).toBe("1");
+    expect(h.chain.mintsSent()).toHaveLength(1);
   });
 
   it("ends pending with no request at all, when the line is advanced on a timer", async () => {

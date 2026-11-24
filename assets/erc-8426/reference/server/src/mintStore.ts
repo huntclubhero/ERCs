@@ -78,6 +78,11 @@ export interface MintRecord {
   gas?: bigint;
   /// Everything sent at `txNonce`, each recorded before it is sent.
   sent: SentTransaction[];
+  /// When a node first took something sent at `txNonce`, or may have. The
+  ///  documented time before a cancellation is counted from here. Absent while
+  ///  every send was definitely refused: nothing is on its way, and nothing is
+  ///  cancelled.
+  sentAtMs?: number;
   /// Taken from the chain when the outcome is decided, never earlier.
   tokenId?: string;
   mintBlock?: bigint;
