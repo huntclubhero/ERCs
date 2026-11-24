@@ -278,6 +278,20 @@ describe("a repeat of an identical request is not a replay (Authorization of pas
     expect(again.body).toEqual(a.body);
   });
 
+  it("refuses a link that has rotated regardless of the window: rotation is checked before the recorded outcome", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    const owner = newSigner();
+    const links = await issuePassTo(h, owner);
+    expect((await request(h.app).post(links.feed!)).status).toBe(200);
+    // The owner rotates through the signed route, inside the window.
+    const { message, signature } = await signChallenge(h, owner, TOKEN_ID, "rotate");
+    expect((await withProof(request(h.app).post(`/manifest/${TOKEN_ID}/rotate`), message, signature)).status).toBe(200);
+    h.clock.advance(1_000);
+    const again = await request(h.app).post(links.feed!);
+    expect(again.status).toBe(404);
+    expect(again.body.error).toBe("unknown_capability");
+  });
+
   it("refuses a capability repeat after the token changed hands, instead of serving the recorded success", async () => {
     const h = buildHarness({ manifestMode: "gated" });
     const owner = newSigner();
