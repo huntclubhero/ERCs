@@ -77,6 +77,9 @@ export class FakeMintChain implements MintChain, ChainReader {
   failLogs = false;
   holdCancels = false;
   refuseSends = false;
+  /// The node refuses every transaction for offering less than the block's
+  ///  base fee.
+  refuseFees = false;
   lag = 0;
   keepState = Number.MAX_SAFE_INTEGER;
   /// Every transaction handed to `send`, in order, repeats included.
@@ -130,6 +133,9 @@ export class FakeMintChain implements MintChain, ChainReader {
     const tx = this.decode(raw);
     if (this.refuseSends) {
       throw new SendRefused("insufficient funds for gas * price + value");
+    }
+    if (this.refuseFees) {
+      throw new SendRefused("max fee per gas less than block base fee", true);
     }
     this.sends.push(tx);
     await this.onSend?.(tx.hash);

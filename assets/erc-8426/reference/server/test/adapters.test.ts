@@ -78,9 +78,14 @@ describe("the production mint chain: a send the node refused, in the words nodes
     expect(await send(rpcError(-32003, "Insufficient funds for gas * price + value"))).toBeInstanceOf(SendRefused);
   });
 
-  it("raises SendRefused for a fee below the block's base fee and for a gas limit no block can hold", async () => {
-    expect(await send(rpcError(-32000, "max fee per gas less than block base fee: address 0x00, maxFeePerGas: 1, baseFee: 7"))).toBeInstanceOf(SendRefused);
-    expect(await send(rpcError(-32000, "exceeds block gas limit"))).toBeInstanceOf(SendRefused);
+  it("raises SendRefused for a fee below the block's base fee and for a gas limit no block can hold, and says which was the fee", async () => {
+    const fee = await send(rpcError(-32000, "max fee per gas less than block base fee: address 0x00, maxFeePerGas: 1, baseFee: 7"));
+    expect(fee).toBeInstanceOf(SendRefused);
+    expect((fee as SendRefused).fee).toBe(true);
+    const gas = await send(rpcError(-32000, "exceeds block gas limit"));
+    expect(gas).toBeInstanceOf(SendRefused);
+    expect((gas as SendRefused).fee).toBe(false);
+    expect(((await send(rpcError(-32000, "insufficient funds for gas * price + value"))) as SendRefused).fee).toBe(false);
   });
 
   it("does not call a node error or a lost answer a refusal: it is not known whether a node took the transaction", async () => {

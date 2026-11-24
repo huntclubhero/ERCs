@@ -932,6 +932,25 @@ describe("pending, and how it ends", () => {
     expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
   });
 
+  it("says delayed once the cancellation at the fee ceiling is refused for a fee below the base fee, and not for a lower fee refused so", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    const { again } = await begin(h);
+    // The base fee rises: every send now offers less than it asks.
+    h.chain.refuseFees = true;
+    for (let period = 1; period < 6; period += 1) {
+      h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+      expect((await again()).body).toEqual({ pending: true });
+    }
+    // The sixth cancellation offers the fee ceiling itself, and is refused:
+    // the fee is above the ceiling, a stated condition.
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
+    h.chain.refuseFees = false;
+    expect((await again()).body).toEqual({ pending: true });
+  });
+
   it("says delayed, with a longer Retry-After, while a stated condition of the documented time does not hold", async () => {
     const h = build();
     const waiting = await begin(h);

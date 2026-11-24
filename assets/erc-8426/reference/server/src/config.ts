@@ -109,7 +109,9 @@ export interface ServerConfig {
   ///   - a node answers (a read or a send that gets no answer is never read as
   ///     one);
   ///   - the chain includes transactions;
-  ///   - the fee stays under `mintFeeCeilingGwei`.
+  ///   - the fee stays under `mintFeeCeilingGwei` (a last cancellation, at the
+  ///     ceiling, that the node refuses for a fee below the base fee, or that
+  ///     is still not included a whole period after it was signed).
   ///  Everything else is the server's to keep, and is no condition: the
   ///  minter can pay (a send the node refuses for lack of funds is not sent,
   ///  the time runs all the same, and once the minter can pay the mint, or

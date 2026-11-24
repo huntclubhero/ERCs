@@ -681,8 +681,8 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
   const cancelled = record.sent.filter((s) => s.kind === "cancel").length;
   // The documented time runs from when the record was written, whatever the
   // node did with what was handed to it: pending starts there.
-  const waited = nowMs - record.createdAtMs;
-  const due = Math.min(MAX_CANCELLATIONS, Math.floor(waited / (config.mintCancelAfterSeconds * 1000)));
+  const periods = Math.floor((nowMs - record.createdAtMs) / (config.mintCancelAfterSeconds * 1000));
+  const due = Math.min(MAX_CANCELLATIONS, periods);
   let next: SentTransaction | undefined;
   if (cancelled < due) {
     next = { kind: "cancel", ...(await node(() => chain.signCancel(txNonce, cancelled))) };
@@ -712,8 +712,11 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
     // `delayed`. The record keeps what was signed, the time keeps running,
     // and what is newest on record goes out at this nonce once the minter
     // can pay: the mint, or past the documented time a cancellation.
+    // One refusal is a stated condition: the last cancellation offers the fee
+    // ceiling, and a node that refuses it for a fee below the base fee says
+    // the fee is above the ceiling.
     if (error instanceof SendRefused) {
-      return false;
+      return error.fee && newest.kind === "cancel" && cancelled + (next ? 1 : 0) === MAX_CANCELLATIONS;
     }
     // Otherwise the node did not answer: a stated condition.
     return true;
@@ -721,5 +724,5 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
   // The last cancellation offers the fee ceiling. If it has been on its way
   // for a whole period and the place is still not consumed, the fee is above
   // the ceiling or the chain is not including transactions.
-  return !next && cancelled === MAX_CANCELLATIONS;
+  return !next && cancelled === MAX_CANCELLATIONS && periods > MAX_CANCELLATIONS;
 }

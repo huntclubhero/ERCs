@@ -105,8 +105,14 @@ export interface MintFound {
 ///  on record at that transaction nonce goes out (the mint, or past the
 ///  documented time a cancellation). An empty minter is not a stated
 ///  condition of the documented time; the issuer keeps its minter funded.
+///  `fee` says the node refused it for offering less than the block's base
+///  fee: where what was refused already offers the fee ceiling, the fee is
+///  above the ceiling, which is a stated condition.
 export class SendRefused extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly fee = false,
+  ) {
     super(message);
     this.name = "SendRefused";
   }
@@ -153,6 +159,9 @@ const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, addres
 ///  "replacement transaction underpriced" are deliberately not here: they do
 ///  not say that nothing of ours is on its way.
 const REFUSED = /insufficient funds|max fee per gas less than block base fee|fee cap less than block base fee|intrinsic gas too low|exceeds block gas limit/i;
+
+/// Of those, the words that say the fee offered is below the block's base fee.
+const UNDER_BASE_FEE = /max fee per gas less than block base fee|fee cap less than block base fee/i;
 
 /// What a node says when it already holds the very transaction: it is sent.
 const ALREADY_HAS_IT = /already known|known transaction|already imported/i;
@@ -267,7 +276,7 @@ export function publicClientMintChain(
           return;
         }
         if (REFUSED.test(said)) {
-          throw new SendRefused(said);
+          throw new SendRefused(said, UNDER_BASE_FEE.test(said));
         }
         throw error;
       }
