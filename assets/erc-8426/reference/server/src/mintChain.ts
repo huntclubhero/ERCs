@@ -35,6 +35,16 @@ export interface SignedTransaction {
   hash: Hex;
   /// The signed bytes, kept so the very same transaction can be sent again.
   raw: Hex;
+  /// The fee per gas and the tip the transaction offers, where the signer
+  ///  sets them. Kept on the record, so that whatever is signed later at the
+  ///  same transaction nonce outbids it, after a restart too.
+  fees?: Fees;
+}
+
+/// What a transaction offers per gas (EIP-1559).
+export interface Fees {
+  maxFeePerGas: bigint;
+  maxPriorityFeePerGas: bigint;
 }
 
 export interface MintLog {
@@ -68,8 +78,11 @@ export interface MintChain {
   signMint(to: Address, txNonce: bigint, gas: bigint): Promise<SignedTransaction>;
   /// Sign a transaction at this transaction nonce that mints nothing and only
   ///  uses the nonce up. `attempt` counts the cancellations already signed for
-  ///  it; each one offers a higher fee than the last. Sends nothing.
-  signCancel(txNonce: bigint, attempt: number): Promise<SignedTransaction>;
+  ///  it; each one offers a higher fee than the last. `floor` is the highest
+  ///  fee and tip the record says were signed at this nonce: the
+  ///  cancellation offers at least 110% of each (what a node asks of a
+  ///  replacement), and never more than the fee ceiling. Sends nothing.
+  signCancel(txNonce: bigint, attempt: number, floor?: Fees): Promise<SignedTransaction>;
   /// Hand the signed bytes to the node. Sending bytes the node already has is
   ///  harmless. Throws `SendRefused` when the node definitely did not take
   ///  them; any other throw means it is not known whether a node took them.
@@ -193,12 +206,15 @@ const MINT_ABI = [
 ///  against a fake chain.
 ///
 ///  Fees: a mint offers what the node estimates at signing time. A
-///  cancellation offers twice that, doubled again for each earlier attempt, so
-///  that it outbids the mint it replaces. No transaction ever offers more per
-///  gas than `feeCeiling` (the documented `mintFeeCeilingGwei`), and the last
-///  cancellation offers exactly that: once it is on its way and still not
-///  included, the fee stays above the ceiling or the chain is not including
-///  transactions, the two stated conditions it can fail on.
+///  cancellation offers twice that, doubled again for each earlier attempt,
+///  and never less than 110% of the highest fee and tip already signed at its
+///  nonce (from the record, and from what this process signed), so that it
+///  outbids what it replaces even after the base fee falls. No transaction
+///  ever offers more per gas than `feeCeiling` (the documented
+///  `mintFeeCeilingGwei`), and the last cancellation offers exactly that: once
+///  it is on its way and still not included, the fee stays above the ceiling
+///  or the chain is not including transactions, the two stated conditions it
+///  can fail on.
 export function publicClientMintChain(
   client: PublicClient,
   account: LocalAccount,
@@ -206,14 +222,27 @@ export function publicClientMintChain(
   chainId: number,
   feeCeiling: bigint = parseGwei(String(defaultConfig().mintFeeCeilingGwei)),
 ): MintChain {
+  // The highest fee and tip this process has signed at each transaction
+  // nonce. The record carries the same (`floor`), which is what counts after
+  // a restart.
+  const signedAt = new Map<bigint, Fees>();
+  const lower = (a: bigint, b: bigint) => (a < b ? a : b);
+  const higher = (a: bigint, b: bigint) => (a > b ? a : b);
+  // 110% of what was signed, rounded up: what a node asks of a replacement.
+  const outbid = (fee: bigint) => (fee * 11n + 9n) / 10n;
+
   const sign = async (
     tx: { to: Address; data?: Hex; gas: bigint; nonce: bigint },
     feeMultiple: bigint,
     atCeiling = false,
+    floor?: Fees,
   ): Promise<SignedTransaction> => {
-    const fees = await client.estimateFeesPerGas();
-    const lower = (a: bigint, b: bigint) => (a < b ? a : b);
-    const maxFeePerGas = atCeiling ? feeCeiling : lower(fees.maxFeePerGas * feeMultiple, feeCeiling);
+    const estimate = await client.estimateFeesPerGas();
+    const before = [floor, signedAt.get(tx.nonce)].filter((f): f is Fees => f !== undefined);
+    const floorFee = before.reduce((most, f) => higher(most, outbid(f.maxFeePerGas)), 0n);
+    const floorTip = before.reduce((most, f) => higher(most, outbid(f.maxPriorityFeePerGas)), 0n);
+    const maxFeePerGas = atCeiling ? feeCeiling : lower(higher(estimate.maxFeePerGas * feeMultiple, floorFee), feeCeiling);
+    const maxPriorityFeePerGas = lower(higher(estimate.maxPriorityFeePerGas * feeMultiple, floorTip), maxFeePerGas);
     const raw = await account.signTransaction({
       type: "eip1559",
       chainId,
@@ -222,9 +251,12 @@ export function publicClientMintChain(
       gas: tx.gas,
       nonce: Number(tx.nonce),
       maxFeePerGas,
-      maxPriorityFeePerGas: lower(fees.maxPriorityFeePerGas * feeMultiple, maxFeePerGas),
+      maxPriorityFeePerGas,
     });
-    return { hash: keccak256(raw), raw };
+    const fees = { maxFeePerGas, maxPriorityFeePerGas };
+    const held = signedAt.get(tx.nonce);
+    signedAt.set(tx.nonce, held ? { maxFeePerGas: higher(held.maxFeePerGas, maxFeePerGas), maxPriorityFeePerGas: higher(held.maxPriorityFeePerGas, maxPriorityFeePerGas) } : fees);
+    return { hash: keccak256(raw), raw, fees };
   };
 
   return {
@@ -262,9 +294,9 @@ export function publicClientMintChain(
       return sign({ to: contract, data, gas, nonce: txNonce }, 1n);
     },
 
-    signCancel(txNonce, attempt) {
+    signCancel(txNonce, attempt, floor) {
       // A transfer of nothing to the minter itself.
-      return sign({ to: account.address, gas: 21_000n, nonce: txNonce }, 2n ** BigInt(attempt + 1), attempt >= MAX_CANCELLATIONS - 1);
+      return sign({ to: account.address, gas: 21_000n, nonce: txNonce }, 2n ** BigInt(attempt + 1), attempt >= MAX_CANCELLATIONS - 1, floor);
     },
 
     async send(raw) {

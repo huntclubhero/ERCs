@@ -5,7 +5,7 @@ import type { ServerConfig } from "./config.js";
 import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassManifest, PassStore } from "./passStore.js";
-import { MAX_CANCELLATIONS, mintedTokenIds, SendRefused, type MintChain } from "./mintChain.js";
+import { MAX_CANCELLATIONS, mintedTokenIds, SendRefused, type Fees, type MintChain } from "./mintChain.js";
 import { mintsCountedIn, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
@@ -708,7 +708,10 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
   const due = Math.min(MAX_CANCELLATIONS, periods);
   let next: SentTransaction | undefined;
   if (cancelled < due) {
-    next = { kind: "cancel", ...(await node(() => chain.signCancel(txNonce, cancelled))) };
+    // Every cancellation outbids what was signed at this nonce before it, by
+    // the fees the record carries.
+    const floor = highestFees(record.sent);
+    next = { kind: "cancel", ...(await node(() => chain.signCancel(txNonce, cancelled, floor))) };
   } else if (record.sent.length === 0) {
     next = { kind: "mint", ...(await node(() => chain.signMint(record.account, txNonce, record.gas!))) };
   }
@@ -748,4 +751,21 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
   // for a whole period and the place is still not consumed, the fee is above
   // the ceiling or the chain is not including transactions.
   return !next && cancelled === MAX_CANCELLATIONS && periods > MAX_CANCELLATIONS;
+}
+
+/// The highest fee and the highest tip signed among these transactions, or
+///  undefined where none of them carries its fees.
+function highestFees(sent: SentTransaction[]): Fees | undefined {
+  let most: Fees | undefined;
+  for (const { fees } of sent) {
+    if (fees) {
+      most = most
+        ? {
+            maxFeePerGas: fees.maxFeePerGas > most.maxFeePerGas ? fees.maxFeePerGas : most.maxFeePerGas,
+            maxPriorityFeePerGas: fees.maxPriorityFeePerGas > most.maxPriorityFeePerGas ? fees.maxPriorityFeePerGas : most.maxPriorityFeePerGas,
+          }
+        : fees;
+    }
+  }
+  return most;
 }

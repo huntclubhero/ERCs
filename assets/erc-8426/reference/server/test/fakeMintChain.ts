@@ -1,7 +1,7 @@
 import { getAddress, keccak256, toHex, type Address, type Hex } from "viem";
 
 import type { ChainReader } from "../src/chainReader.js";
-import { SendRefused, type MintChain, type MintFound, type MintReceipt, type SignedTransaction } from "../src/mintChain.js";
+import { SendRefused, type Fees, type MintChain, type MintFound, type MintReceipt, type SignedTransaction } from "../src/mintChain.js";
 import type { CommitInput, MintRecord, MintStore } from "../src/mintStore.js";
 
 /// A chain small enough to read in one sitting, standing in for a node behind
@@ -88,6 +88,10 @@ export class FakeMintChain implements MintChain, ChainReader {
   onSend: ((hash: Hex) => Promise<void>) | undefined;
   /// Every block a state read was asked at.
   stateReadsAt: bigint[] = [];
+  /// The fees a mint is signed with, and the floor each cancellation was
+  ///  asked to outbid.
+  feesOffered: Fees = { maxFeePerGas: 25_000_000_000n, maxPriorityFeePerGas: 2_000_000_000n };
+  cancelFloors: Array<Fees | undefined> = [];
 
   // blocks[0] is the empty genesis block; blocks[n] holds block n.
   private blocks: FakeTx[][] = [[]];
@@ -121,10 +125,11 @@ export class FakeMintChain implements MintChain, ChainReader {
   }
 
   async signMint(to: Address, txNonce: bigint, gas: bigint): Promise<SignedTransaction> {
-    return this.sign({ from: this.minter, nonce: txNonce, kind: "mint", to, gas });
+    return { ...this.sign({ from: this.minter, nonce: txNonce, kind: "mint", to, gas }), fees: this.feesOffered };
   }
 
-  async signCancel(txNonce: bigint, attempt: number): Promise<SignedTransaction> {
+  async signCancel(txNonce: bigint, attempt: number, floor?: Fees): Promise<SignedTransaction> {
+    this.cancelFloors.push(floor);
     return this.sign({ from: this.minter, nonce: txNonce, kind: "cancel", gas: 21_000n, attempt });
   }
 

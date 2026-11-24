@@ -123,6 +123,69 @@ describe("the production mint chain: the fee ceiling stated as a number", () => 
   });
 });
 
+describe("the production mint chain: a later transaction at a nonce outbids what was signed there", () => {
+  /// A node whose base fee the test moves.
+  function clientWithBaseFee(gwei: { base: bigint }): PublicClient {
+    return createPublicClient({
+      transport: custom(
+        {
+          async request({ method }: { method: string }) {
+            switch (method) {
+              case "eth_chainId":
+                return "0x1";
+              case "eth_blockNumber":
+                return "0x64";
+              case "eth_getBlockByNumber":
+                return { number: "0x64", baseFeePerGas: `0x${gwei.base.toString(16)}`, timestamp: "0x1", hash: `0x${"11".repeat(32)}`, transactions: [] };
+              case "eth_maxPriorityFeePerGas":
+              case "eth_gasPrice":
+                return "0x3b9aca00";
+              default:
+                throw rpcError(-32601, `unexpected ${method}`);
+            }
+          },
+        },
+        { retryCount: 0 },
+      ),
+    });
+  }
+  const fees = (signed: { raw: `0x${string}` }) => {
+    const tx = parseTransaction(signed.raw);
+    return { maxFeePerGas: tx.maxFeePerGas!, maxPriorityFeePerGas: tx.maxPriorityFeePerGas! };
+  };
+  const atLeastTenPercentOver = (later: bigint, earlier: bigint) => later * 10n >= earlier * 11n;
+
+  it("offers at least 110% of the mint's fee and tip in the first cancellation after the base fee falls, and records what it signed", async () => {
+    const node = { base: parseGwei("20") };
+    const chain = publicClientMintChain(clientWithBaseFee(node), minter, CONTRACT, 1, parseGwei("200"));
+    const mintSigned = await chain.signMint(holder.address, 0n, 100_000n);
+    const mint = fees(mintSigned);
+    expect(mintSigned.fees).toEqual(mint);
+    node.base = parseGwei("2");
+    const cancelSigned = await chain.signCancel(0n, 0);
+    const cancel = fees(cancelSigned);
+    expect(cancelSigned.fees).toEqual(cancel);
+    expect(atLeastTenPercentOver(cancel.maxFeePerGas, mint.maxFeePerGas)).toBe(true);
+    expect(atLeastTenPercentOver(cancel.maxPriorityFeePerGas, mint.maxPriorityFeePerGas)).toBe(true);
+    // And each later cancellation outbids the one before it.
+    node.base = parseGwei("1");
+    const next = fees(await chain.signCancel(0n, 1));
+    expect(atLeastTenPercentOver(next.maxFeePerGas, cancel.maxFeePerGas)).toBe(true);
+  });
+
+  it("takes the floor from what the record says was signed, so a restarted server still outbids, and never goes over the ceiling", async () => {
+    const node = { base: parseGwei("2") };
+    const ceiling = parseGwei("50");
+    const restarted = publicClientMintChain(clientWithBaseFee(node), minter, CONTRACT, 1, ceiling);
+    const signedBefore = { maxFeePerGas: parseGwei("41"), maxPriorityFeePerGas: parseGwei("3") };
+    const cancel = fees(await restarted.signCancel(0n, 0, signedBefore));
+    expect(atLeastTenPercentOver(cancel.maxFeePerGas, signedBefore.maxFeePerGas)).toBe(true);
+    expect(atLeastTenPercentOver(cancel.maxPriorityFeePerGas, signedBefore.maxPriorityFeePerGas)).toBe(true);
+    const capped = fees(await restarted.signCancel(0n, 1, { maxFeePerGas: parseGwei("48"), maxPriorityFeePerGas: parseGwei("3") }));
+    expect(capped.maxFeePerGas).toBe(ceiling);
+  });
+});
+
 describe("the production adapters: a node error is never read as an answer", () => {
   const failures = [rpcError(-32603, "Internal error"), rpcError(-32603, "upstream request timeout"), rpcError(-32000, "header not found"), rpcError(-32005, "rate limit exceeded")];
   const revert = Object.assign(rpcError(3, "execution reverted"), { data: "0x" });

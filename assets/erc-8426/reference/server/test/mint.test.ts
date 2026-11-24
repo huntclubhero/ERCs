@@ -980,6 +980,18 @@ describe("pending, and how it ends", () => {
     expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
   });
 
+  it("records the fees each transaction was signed with, and asks every cancellation to outbid the highest of them at its nonce", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    h.chain.holdCancels = true;
+    const { again } = await begin(h);
+    const [record] = await h.store.all();
+    expect(record!.sent[0]!.fees).toEqual(h.chain.feesOffered);
+    h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+    await again();
+    expect(h.chain.cancelFloors).toEqual([h.chain.feesOffered]);
+  });
+
   it("says delayed once the cancellation at the fee ceiling is refused for a fee below the base fee, and not for a lower fee refused so", async () => {
     const h = build();
     h.chain.holdMints = true;

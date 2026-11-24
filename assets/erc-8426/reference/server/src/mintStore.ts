@@ -1,5 +1,7 @@
 import { getAddress, type Address, type Hex } from "viem";
 
+import type { Fees } from "./mintChain.js";
+
 /// The Pass Issuer's own record of its mints (First issuance at mint).
 ///
 ///  A mint challenge names no token id, so what fixes which token a proof
@@ -68,11 +70,14 @@ export interface IssuedMintChallenge {
 ///     the proof when the record was to be written. Nothing was sent.
 export type MintState = "open" | "minted" | "minted_several" | "not_minted" | "already_minted" | "not_eligible";
 
-/// One thing sent, or about to be sent, at the record's transaction nonce.
+/// One thing sent, or about to be sent, at the record's transaction nonce,
+///  with the fee and tip it was signed with, so that what is signed later at
+///  that nonce outbids it.
 export interface SentTransaction {
   kind: "mint" | "cancel";
   hash: Hex;
   raw: Hex;
+  fees?: Fees;
 }
 
 export interface MintRecord {
