@@ -1286,6 +1286,86 @@ describe("pending, and how it ends", () => {
     expect(h.chain.settledNonces).toContain(0n);
   });
 
+  it("signs the first cancellation at a nonce a reorganization reopened late at the record's own attempt, so the gap's last falls due when the record's does", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    h.chain.holdCancels = true;
+    // An operator's transaction at nonce 0, in block 1: the record takes 1.
+    h.chain.useMinterNonce(1);
+    const { again } = await begin(h);
+    // Three periods pass with the line stepping: three cancellations at 1.
+    for (let i = 0; i < 3; i += 1) {
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
+      await advanceLine(h.deps);
+    }
+    // Block 1 is replaced, and the operator's transaction is not in it.
+    h.chain.reorganize(1, () => []);
+    await again();
+    const attemptsAtGap = async () => ((await h.store.all())[0]!.gaps ?? []).map((gap) => gap.attempt);
+    // Found in the third period: the gap's first cancellation is the third.
+    expect(await attemptsAtGap()).toEqual([2]);
+    // A step in the same period signs nothing more at the gap.
+    h.clock.advance(seconds(MINT_LINE_TIMER_SECONDS));
+    await again();
+    expect(await attemptsAtGap()).toEqual([2]);
+    for (let period = 4; period <= MAX_CANCELLATIONS; period += 1) {
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
+      await again();
+    }
+    // The gap's last cancellation, at the ceiling, is signed in the record's
+    // last period, as the record's own is.
+    expect(await attemptsAtGap()).toEqual([2, 3, 4, 5]);
+    const record = (await h.store.all())[0]!;
+    expect(record.sent.filter((s) => s.kind === "cancel")).toHaveLength(MAX_CANCELLATIONS);
+    expect(h.chain.sends.filter((tx) => tx.nonce === 0n && tx.kind === "cancel").at(-1)?.attempt).toBe(MAX_CANCELLATIONS - 1);
+  });
+
+  it("never says delayed when the only thing holding the place is a cancellation at a reopened nonce the minter cannot pay for, in the step it is first refused too", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    h.chain.holdCancels = true;
+    // An operator's transaction at nonce 0, in block 1: the record takes 1.
+    h.chain.useMinterNonce(1);
+    const { again } = await begin(h);
+    // Every period passes with the line stepping: the record's last
+    // cancellation, at the ceiling, is signed and a node takes it.
+    for (let i = 0; i < MAX_CANCELLATIONS; i += 1) {
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
+      await advanceLine(h.deps);
+    }
+    // Block 1 is replaced, and the operator's transaction is not in it: 0
+    // reopens, and the node refuses its cancellation for lack of funds.
+    h.chain.reorganize(1, () => []);
+    const send = h.chain.send.bind(h.chain);
+    h.chain.send = async (raw) => {
+      const tx = JSON.parse(Buffer.from(raw.slice(2), "hex").toString("utf8")) as { kind: string; nonce: string };
+      if (tx.kind === "cancel" && BigInt(tx.nonce) === 0n) {
+        throw new SendRefused("insufficient funds for gas * price + value");
+      }
+      return send(raw);
+    };
+    // The first step after that comes more than one block gap after the node
+    // took the record's last cancellation: that step finds the gap, signs
+    // its cancellation and is refused, and the record's place is not
+    // included for that reason alone.
+    h.clock.advance(seconds(h.config.mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS + 1));
+    h.chain.mine(1);
+    const bodies: unknown[] = [(await again()).body];
+    for (let i = 0; i < 12; i += 1) {
+      h.clock.advance(seconds(MINT_LINE_TIMER_SECONDS));
+      h.chain.mine(1);
+      bodies.push((await again()).body);
+    }
+    const record = (await h.store.all())[0]!;
+    expect(record.sent.filter((s) => s.kind === "cancel")).toHaveLength(MAX_CANCELLATIONS);
+    // Found in the last period, the gap's one cancellation is its last.
+    expect((record.gaps ?? []).map((gap) => gap.attempt)).toEqual([MAX_CANCELLATIONS - 1]);
+    // Every stated condition holds (blocks keep coming, the fee is low, the
+    // node answers); only the minter cannot pay. Nothing says delayed.
+    expect(bodies[0]).toEqual({ pending: true });
+    expect(bodies.filter((b) => JSON.stringify(b).includes("delayed"))).toEqual([]);
+  });
+
   it("ends a mint queued behind a stuck one: the bound on pending holds for every place in the line", async () => {
     const h = build();
     h.chain.holdMints = true;

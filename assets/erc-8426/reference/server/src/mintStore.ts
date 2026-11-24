@@ -86,6 +86,11 @@ export interface SentTransaction {
 /// A cancellation at a nonce below a record's own.
 export interface GapTransaction extends SentTransaction {
   txNonce: bigint;
+  /// The cancellation's place in the schedule: 0 for the first, and
+  ///  MAX_CANCELLATIONS - 1 for the last, at the fee ceiling. A gap found
+  ///  late starts at the record's own attempt, so this can be above the
+  ///  number of cancellations signed at the nonce before it.
+  attempt?: number;
 }
 
 export interface MintRecord {

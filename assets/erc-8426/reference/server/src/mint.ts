@@ -922,9 +922,12 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
   const signedGaps: GapTransaction[] = [];
   for (let gapNonce = gapFrom; gapNonce < txNonce && due > 0; gapNonce += 1n) {
     const at = gaps.filter((gap) => gap.txNonce === gapNonce);
-    if (at.length < due) {
-      const attempt = at.length;
-      signedGaps.push({ txNonce: gapNonce, kind: "cancel", ...(await node(() => chain.signCancel(gapNonce, attempt, highestFees(at)))) });
+    // A gap found late does not start the schedule again: its next
+    // cancellation is signed at the record's own attempt, so the gap's last
+    // cancellation, at the fee ceiling, is due when the record's is.
+    if (gapAttempt(at) < due - 1) {
+      const attempt = due - 1;
+      signedGaps.push({ txNonce: gapNonce, kind: "cancel", attempt, ...(await node(() => chain.signCancel(gapNonce, attempt, highestFees(at)))) });
     }
   }
   gaps.push(...signedGaps);
@@ -948,12 +951,22 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
     const at = gaps.filter((gap) => gap.txNonce === gapNonce);
     const newestGap = at[at.length - 1];
     if (newestGap) {
-      const found = await handOver(chain, newestGap, at.length === MAX_CANCELLATIONS, late);
+      const found = await handOver(chain, newestGap, gapAttempt(at) === MAX_CANCELLATIONS - 1, late);
       gapVerdict = { delayed: gapVerdict.delayed || (found?.delayed ?? false), ...(gapVerdict.unpaid || found?.unpaid ? { unpaid: true } : {}) };
     }
   }
-  const own = await sendOwn(written, deps, nowMs, next, cancelled, late, aheadUnpaid);
+  // A reopened nonce below this one whose cancellation the minter cannot pay
+  // for holds this place up in this same step, as a place ahead does.
+  const own = await sendOwn(written, deps, nowMs, next, cancelled, late, aheadUnpaid || gapVerdict.unpaid === true);
   return { delayed: own.delayed || gapVerdict.delayed, ...(own.unpaid || gapVerdict.unpaid ? { unpaid: true } : {}), ...(own.taken ? { taken: true } : {}) };
+}
+
+/// The attempt of the newest cancellation on record at a reopened nonce, or
+///  -1 where there is none. A record written before gaps carried their
+///  attempt signed them one attempt after another.
+function gapAttempt(at: GapTransaction[]): number {
+  const newest = at[at.length - 1];
+  return newest === undefined ? -1 : (newest.attempt ?? at.length - 1);
 }
 
 /// Hand one signed transaction to the node. Returns undefined where the node
