@@ -482,6 +482,21 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
     expect(res.headers["retry-after"]).toBeDefined();
   });
 
+  it("reads what the account still holds at a block no older than the mint's, and says read_failed where the node is behind it", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    expect((await again()).status).toBe(200);
+    // This node has not reached the block that holds the mint: at its head
+    // the token does not exist yet, which says nothing about the account.
+    h.chain.lag = DEPTH + 1;
+    const behind = await getChallenge(h, signer.address);
+    expect(behind.status).toBe(503);
+    expect(behind.body).toEqual({ error: "read_failed" });
+    h.chain.lag = 0;
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: ["1"] });
+  });
+
   it("declines, before anything is sent, a mint that asks for more gas than the ceiling", async () => {
     const h = build({ mintGasCeiling: 100_000 });
     // The first mint in a block is estimated at 90,000; with half as much

@@ -127,14 +127,21 @@ export function pickupHashOf(pickup: string): string {
 /// What the server has minted for the account, as every answer of the mint
 ///  challenge endpoint names it: `tokenIds` lists each token minted for the
 ///  account that the account still holds (a fresh read each), and `pending`
-///  says a mint for it is not yet decided, with no id for it. Throws when a
-///  read could not be taken: a token is never dropped from the list because
-///  the node did not answer.
+///  says a mint for it is not yet decided, with no id for it. Each holding is
+///  read at the head the node names, which must be no older than the block
+///  that holds that token's mint. Throws when a read could not be taken, or
+///  only at an older block: a token is never dropped from the list because
+///  the node did not answer or has not reached its mint.
 async function mintedFor(records: MintRecord[], deps: MintDeps): Promise<{ tokenIds: string[]; pending?: true }> {
   const tokenIds: string[] = [];
-  for (const record of records) {
-    if (record.state === "minted" && record.tokenId !== undefined) {
-      const owner = await deps.chain.ownerOf(deps.config.contract, record.tokenId);
+  const minted = records.filter((record) => record.state === "minted" && record.tokenId !== undefined);
+  const head = minted.length === 0 ? 0n : await deps.mintChain.head();
+  for (const record of minted) {
+    if (record.tokenId !== undefined) {
+      if (head < record.mintBlock!) {
+        throw new Error("the node is behind the block that holds the mint");
+      }
+      const owner = await deps.chain.ownerOf(deps.config.contract, record.tokenId, head);
       if (owner !== null && isAddressEqual(owner, record.account)) {
         tokenIds.push(record.tokenId);
       }
