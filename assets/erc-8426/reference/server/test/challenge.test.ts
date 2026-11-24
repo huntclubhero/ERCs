@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import { parseSiweMessage } from "viem/siwe";
 
-import { createNonceStore } from "../src/nonceStore.js";
+import { createNonceStore, expiringMap } from "../src/nonceStore.js";
+import { createMintStore } from "../src/mintStore.js";
 import { buildHarness, newSigner } from "./helpers.js";
 
 describe("POST /challenge", () => {
@@ -65,6 +66,63 @@ describe("the nonce store behind /challenge and /manifest/:tokenId/challenge", (
     store.issue("late", 10_000_000, 2_000);
     expect(store.held()).toBe(1);
     expect(store.consume("late", 2_000)).toBe(true);
+  });
+
+  it("sweeps a flood of nonces issued in order of expiry in work that grows with the flood, not with its square: each sweep stops at the first live nonce", () => {
+    const entries = new Map<string, number>();
+    let looked = 0;
+    const expiring = expiringMap(entries, (expiry: number) => {
+      looked += 1;
+      return expiry;
+    });
+    const flood = 10_000;
+    for (let i = 0; i < flood; i += 1) {
+      // A constant lifetime of 1,000 on a clock that moves 1 a nonce.
+      expiring.sweep(i);
+      expiring.set(`n${i}`, i + 1_000);
+    }
+    expect(entries.size).toBe(1_000);
+    // A write looks at its own expiry, a sweep at each nonce it drops and the
+    // one live nonce it stops at.
+    expect(looked).toBeLessThanOrEqual(3 * flood);
+  });
+
+  it("never keeps a nonce past its expiry nor drops one before it when expiries are written out of order", () => {
+    const store = createNonceStore();
+    store.issue("long", 10_000, 0);
+    store.issue("short", 100, 0);
+    store.issue("middle", 5_000, 0);
+    // "short" expired behind a live nonce: the sweep still drops it.
+    store.issue("next", 20_000, 200);
+    expect(store.held()).toBe(3);
+    expect(store.consume("short", 200)).toBe(false);
+    // Once the ones out of order are gone the early stop is back, and still
+    // drops only what expired.
+    store.issue("after", 30_000, 6_000);
+    expect(store.held()).toBe(3);
+    expect(store.consume("middle", 6_000)).toBe(false);
+    expect(store.consume("long", 6_000)).toBe(true);
+    store.issue("last", 40_000, 25_000);
+    expect(store.held()).toBe(2);
+    expect(store.consume("next", 25_000)).toBe(false);
+    expect(store.consume("after", 25_000)).toBe(true);
+    expect(store.consume("last", 25_000)).toBe(true);
+  });
+
+  it("drops a mint challenge kept for the repeat window only once that window is over, and an expired one behind it at once", async () => {
+    const store = createMintStore();
+    const account = newSigner().address;
+    await store.issue("kept", { account, expiresAtMs: 1_000 }, 0);
+    await store.issue("plain", { account, expiresAtMs: 1_500 }, 100);
+    // A verified presentation keeps the first past the second.
+    await store.verified("kept", { messageDigest: "m", pickupHash: "p" }, 500, 9_000);
+    await store.issue("fresh", { account, expiresAtMs: 12_000 }, 2_000);
+    expect(await store.issued()).toBe(2);
+    expect(await store.challenge("plain", 2_000)).toBeUndefined();
+    expect((await store.challenge("kept", 2_000))?.expiresAtMs).toBe(9_000);
+    await store.issue("later", { account, expiresAtMs: 20_000 }, 9_000);
+    expect(await store.issued()).toBe(2);
+    expect(await store.challenge("kept", 9_000)).toBeUndefined();
   });
 
   it("drops the expired nonces of the challenge endpoints, which anyone can ask for, on the server's own clock", async () => {

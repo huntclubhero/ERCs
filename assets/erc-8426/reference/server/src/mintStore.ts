@@ -1,6 +1,7 @@
 import { getAddress, type Address, type Hex } from "viem";
 
 import type { Fees } from "./mintChain.js";
+import { expiringMap } from "./nonceStore.js";
 
 /// The Pass Issuer's own record of its mints (First issuance at mint).
 ///
@@ -228,6 +229,7 @@ export function mintsCountedIn(records: MintRecord[]): number {
 
 export function createMintStore(): MintStore {
   const challenges = new Map<string, IssuedMintChallenge>();
+  const expiring = expiringMap(challenges, (challenge) => challenge.expiresAtMs);
   const records = new Map<string, MintRecord>();
 
   // Callers get copies, so a record changes only through `update`.
@@ -241,12 +243,8 @@ export function createMintStore(): MintStore {
 
   return {
     async issue(nonce, challenge, nowMs) {
-      for (const [issued, { expiresAtMs }] of challenges) {
-        if (nowMs >= expiresAtMs) {
-          challenges.delete(issued);
-        }
-      }
-      challenges.set(nonce, { ...challenge, account: getAddress(challenge.account) });
+      expiring.sweep(nowMs);
+      expiring.set(nonce, { ...challenge, account: getAddress(challenge.account) });
     },
 
     async issued() {
@@ -276,7 +274,9 @@ export function createMintStore(): MintStore {
             ? { messageDigest: mark.messageDigest, atMs: nowMs }
             : issued.verified,
       };
-      challenges.set(nonce, stands);
+      // Kept for the repeat window, which can put it out of the order of
+      // expiry: the store's sweep takes care of that.
+      expiring.set(nonce, stands);
       return { ...stands };
     },
 
