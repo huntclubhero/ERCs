@@ -179,17 +179,19 @@ export const MAX_CANCELLATIONS = 6;
 ///  when the record of the mint is written:
 ///
 ///    (MAX_CANCELLATIONS + 1) x mintFirstCancellationSeconds
-///      + mintDepthBlocks x mintBlockSeconds
+///      + mintDepthBlocks x (mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS)
 ///
-///  With this configuration's defaults that is 7 x 120 + 12 x 12 = 984
-///  seconds. Why it holds, by the code's own path: the last cancellation, at
-///  the fee ceiling, is due 6 x mintFirstCancellationSeconds after the record
-///  is written and goes out at the next step of the line (a request, or the
-///  timer in server.ts, every 15 seconds). One more period after it falls due,
-///  the transaction nonce is consumed, or the answer says `delayed` (the fee
-///  is above the ceiling, or the chain is not including transactions). Once
-///  consumed, whatever consumed it is `mintDepthBlocks` deep within that
-///  many blocks, and the next request or step decides the outcome.
+///  With this configuration's defaults that is 7 x 120 + 12 x 24 = 1,128
+///  seconds. The block gap, `mintBlockSeconds` plus the slack, is the
+///  longest the stated conditions let the chain go without a block. Why it
+///  holds, by the code's own path: the last cancellation, at the fee
+///  ceiling, is due 6 x mintFirstCancellationSeconds after the record is
+///  written and goes out at the next step of the line (a request, or the
+///  timer in server.ts, every 15 seconds); within one block gap the
+///  transaction nonce is consumed, or the answer says `delayed`. Whatever
+///  consumed it is `mintDepthBlocks` deep within that many block gaps, and
+///  the next step decides the outcome. Two steps and one gap fit in the
+///  period this leaves (`assertMintTiming`).
 ///
 ///  It holds while these three conditions do, which this server does not
 ///  control, and the pending answer carries `delayed: true` while one of
@@ -198,32 +200,32 @@ export const MAX_CANCELLATIONS = 6;
 ///     one; a send the node answers, "nonce too low" for example, is an
 ///     answer);
 ///   - the chain includes transactions: a block at least every
-///     `mintBlockSeconds`, and a transaction at the fee ceiling in the block
-///     after it is sent (read from the head block's own timestamp: a head
-///     older than `mintBlockSeconds` plus `MINT_BLOCK_SLACK_SECONDS` by this
-///     server's clock does not hold it);
-///   - the fee stays under `mintFeeCeilingGwei` (read from the head block's
-///     base fee: one above the ceiling does not hold it; and a last
-///     cancellation, at the ceiling, that the node refuses for a fee below
-///     the base fee, or that is still not included a whole period after a
-///     node first took it, shows one of these two does not hold).
+///     `mintBlockSeconds` plus `MINT_BLOCK_SLACK_SECONDS`, by the head
+///     block's own timestamp against this server's clock, and a transaction
+///     at the fee ceiling included within one such gap after a node takes it
+///     (a head older than that, or a last cancellation, at the ceiling, that
+///     a node took longer ago and that is still not included, does not hold
+///     it);
+///   - the fee stays under `mintFeeCeilingGwei` (a head block whose base fee
+///     is above the ceiling, or a last cancellation that the node refuses
+///     for a fee below the base fee, does not hold it).
 ///  The head is read once for each step of the line and by the mint
 ///  challenge endpoint, so both endpoints say `delayed` for these from the
 ///  first step that sees them, before any cancellation.
 ///  With all three holding, the minter able to pay and the server doing its
 ///  part below, pending ends inside this number, so pending that outlives it
-///  while the chain answers says `delayed` too: a condition did not hold in
-///  a way the head did not show (a block gap inside the slack), or the
-///  server did not do its part (a store that takes no writes), which is then
-///  said as `delayed` rather than not at all.
+///  while the chain answers says `delayed` too: the server did not do its
+///  part (a store that takes no writes, for example), which is then said as
+///  `delayed` rather than not at all.
 ///
 ///  Everything else is the server's to keep, and is no condition: the
 ///  minter can pay (a send the node refuses for lack of funds is not sent,
 ///  the time runs all the same, nothing says `delayed` for it, and once the
 ///  minter can pay the mint, or past its time a cancellation, goes out at the
-///  recorded nonce); the store takes writes; and something carries the line
-///  forward (each request does, and server.ts runs a timer whose interval
-///  plus one block is less than `mintFirstCancellationSeconds`). A mint whose
+///  recorded nonce, and the time runs again from then); the store takes
+///  writes; and something carries the line forward (each request does, and
+///  server.ts runs a timer two of whose intervals plus one block gap fit in
+///  `mintFirstCancellationSeconds`). A mint whose
 ///  transaction nonce was consumed by a transaction this server did not
 ///  record ends without an operator: once that is `mintDepthBlocks` deep,
 ///  the Contract's logs, from `mintDepthBlocks` below the block the record
@@ -235,27 +237,33 @@ export const MAX_CANCELLATIONS = 6;
 export const MINT_LINE_TIMER_SECONDS = 15;
 
 /// How much older than `mintBlockSeconds` the head block may be, by its own
-///  timestamp against this server's clock, before the chain counts as not
-///  including transactions and the pending answer says `delayed`: room for
-///  the two clocks to differ, for a block to reach the node, and for one
-///  missed block. A gap inside the slack is not reported as such; should it
-///  make pending outlive the documented time, the answer past that time
-///  says `delayed`.
+///  timestamp against this server's clock, while the chain still counts as
+///  including transactions: room for the two clocks to differ, for a block
+///  to reach the node, and for one missed block. The stated condition
+///  includes it, and so does the documented time.
 export const MINT_BLOCK_SLACK_SECONDS = 12;
 
-/// The assumption the documented time rests on: the line's timer plus one
-///  block is less than `mintFirstCancellationSeconds`, so that a cancellation
-///  that falls due goes out, and is included, before the next one falls due.
-///  Throws, saying so, where the configuration breaks it: a server that
-///  serves the mint endpoint refuses to start then.
+/// The longest the stated conditions let the chain go without a block, in
+///  seconds: `mintBlockSeconds` plus `MINT_BLOCK_SLACK_SECONDS`.
+export function mintBlockGapSeconds(config: ServerConfig): number {
+  return config.mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS;
+}
+
+/// The assumption the documented time rests on: two steps of the line's
+///  timer plus one block gap fit in `mintFirstCancellationSeconds`, so that a
+///  cancellation that falls due goes out and is included before the next
+///  one falls due, and the last one's outcome is decided by one more step
+///  inside the period the documented time leaves for it. Throws, saying so,
+///  where the configuration breaks it: a server that serves the mint
+///  endpoint refuses to start then.
 export function assertMintTiming(config: ServerConfig): void {
-  if (MINT_LINE_TIMER_SECONDS + config.mintBlockSeconds >= config.mintFirstCancellationSeconds) {
+  if (2 * MINT_LINE_TIMER_SECONDS + mintBlockGapSeconds(config) > config.mintFirstCancellationSeconds) {
     throw new Error(
-      `the documented time needs the line's timer (${MINT_LINE_TIMER_SECONDS} s) plus one block (mintBlockSeconds, ${config.mintBlockSeconds} s) to be less than mintFirstCancellationSeconds (${config.mintFirstCancellationSeconds} s)`,
+      `the documented time needs two steps of the line's timer (${MINT_LINE_TIMER_SECONDS} s each) plus one block gap (mintBlockSeconds plus MINT_BLOCK_SLACK_SECONDS, ${mintBlockGapSeconds(config)} s) to fit in mintFirstCancellationSeconds (${config.mintFirstCancellationSeconds} s)`,
     );
   }
 }
 
 export function mintPendingBoundSeconds(config: ServerConfig): number {
-  return (MAX_CANCELLATIONS + 1) * config.mintFirstCancellationSeconds + config.mintDepthBlocks * config.mintBlockSeconds;
+  return (MAX_CANCELLATIONS + 1) * config.mintFirstCancellationSeconds + config.mintDepthBlocks * mintBlockGapSeconds(config);
 }

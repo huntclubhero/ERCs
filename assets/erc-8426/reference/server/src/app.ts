@@ -112,8 +112,8 @@ export function createApp(deps: AppDeps): Express {
     if (config.manifestMode !== "gated") {
       throw new Error('the mint endpoint is served only in the gated configuration: set manifestMode to "gated"');
     }
-    // The documented time holds only where the line's timer plus one block is
-    // less than the time of the first cancellation (config.ts).
+    // The documented time holds only where two steps of the line's timer plus
+    // one block gap fit in the time of the first cancellation (config.ts).
     assertMintTiming(config);
     // With a mint endpoint, `mint` names its action and nothing else.
     if (config.capabilityActions.includes(config.mintAction)) {

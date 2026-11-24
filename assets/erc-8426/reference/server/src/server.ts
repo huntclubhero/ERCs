@@ -78,8 +78,8 @@ function main(): void {
 
   // Pending ends within the documented time only if something carries the
   // minter's line forward when no holder asks: a mint that does not land is
-  // cancelled, and its outcome is taken from the chain, on this timer. Its
-  // interval plus one block is less than `mintFirstCancellationSeconds`,
+  // cancelled, and its outcome is taken from the chain, on this timer. Two of
+  // its intervals plus one block gap fit in `mintFirstCancellationSeconds`,
   // which the documented time assumes (config.ts).
   if (mint) {
     const mintDeps = { config, verifier, chain, passStore, mintChain: mint.chain, mintStore: mint.store, eligible: mint.eligible };

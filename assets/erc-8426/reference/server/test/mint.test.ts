@@ -1014,11 +1014,13 @@ describe("pending, and how it ends", () => {
     expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
   });
 
-  it("states the documented time as a number: (MAX_CANCELLATIONS + 1) x mintFirstCancellationSeconds + mintDepthBlocks x mintBlockSeconds, 984 seconds by default", () => {
+  it("states the documented time as a number: (MAX_CANCELLATIONS + 1) x mintFirstCancellationSeconds + mintDepthBlocks x (mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS), 1,128 seconds by default", () => {
     const config = defaultConfig();
-    expect(MAX_CANCELLATIONS).toBe(6);
-    expect(mintPendingBoundSeconds(config)).toBe((MAX_CANCELLATIONS + 1) * config.mintFirstCancellationSeconds + config.mintDepthBlocks * config.mintBlockSeconds);
-    expect(mintPendingBoundSeconds(config)).toBe(984);
+    expect([MAX_CANCELLATIONS, MINT_BLOCK_SLACK_SECONDS]).toEqual([6, 12]);
+    expect(mintPendingBoundSeconds(config)).toBe(
+      (MAX_CANCELLATIONS + 1) * config.mintFirstCancellationSeconds + config.mintDepthBlocks * (config.mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS),
+    );
+    expect(mintPendingBoundSeconds(config)).toBe(1128);
   });
 
   it("says delayed once pending outlives the documented time while the chain answers: here the chain stops making blocks, and carries no block times to show it sooner", async () => {
@@ -1360,7 +1362,7 @@ describe("pending, and how it ends", () => {
     expect(h.chain.mintsSent()).toHaveLength(0);
   });
 
-  it("counts the whole period after the last cancellation from when a node first took it: a minter that could not pay is not delayed the moment it can", async () => {
+  it("says delayed once the cancellation at the fee ceiling is not included one block gap after a node first took it, counted from then: a minter that could not pay is not delayed the moment it can", async () => {
     const h = build();
     h.chain.refuseSends = true;
     const { again } = await begin(h);
@@ -1376,8 +1378,9 @@ describe("pending, and how it ends", () => {
     expect((await again()).body).toEqual({ pending: true });
     expect(h.chain.sends.map((tx) => tx.attempt)).toEqual([MAX_CANCELLATIONS - 1]);
     expect((await h.store.all())[0]?.sent.at(-1)?.takenAtMs).toBe(h.clock.now());
-    // Not included a whole period after a node took it: a stated condition.
-    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds) - 1);
+    // Not included within one block gap (mintBlockSeconds plus the slack)
+    // after a node took it: a stated condition does not hold.
+    h.clock.advance(seconds(h.config.mintBlockSeconds + MINT_BLOCK_SLACK_SECONDS));
     expect((await again()).body).toEqual({ pending: true });
     h.clock.advance(1);
     expect((await again()).body).toEqual({ pending: true, delayed: true });
@@ -1899,18 +1902,20 @@ describe("what an independent review found", () => {
     expect(start).toThrow(/gated/);
   });
 
-  it("refuses to serve the mint endpoint where the line's timer plus one block is not less than the time of the first cancellation, which the documented time rests on", () => {
+  it("refuses to serve the mint endpoint where two steps of the line's timer plus one block gap are more than the time of the first cancellation, which the documented time rests on", () => {
     const start = (overrides: Partial<ServerConfig>) => {
       const config = defaultConfig({ manifestMode: "gated", ...overrides });
       const chain = new FakeMintChain(config.contract);
       return () => createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain, passStore: createPassStore(config), mint: { chain, store: createMintStore() } });
     };
-    // 15 s timer + 12 s block = 27 s.
+    // Two 15 s timer steps + a 12 s block + 12 s of slack = 54 s: one step
+    // sends the last cancellation, a block gap includes it, and after the
+    // depth one more step decides the outcome.
     expect(MINT_LINE_TIMER_SECONDS).toBe(15);
-    expect(start({ mintFirstCancellationSeconds: 27 })).toThrow(/mintFirstCancellationSeconds/);
+    expect(start({ mintFirstCancellationSeconds: 53 })).toThrow(/mintFirstCancellationSeconds/);
     expect(start({ mintFirstCancellationSeconds: 60, mintBlockSeconds: 45 })).toThrow(/mintFirstCancellationSeconds/);
     expect(() => assertMintTiming(defaultConfig({ mintFirstCancellationSeconds: 20 }))).toThrow(/mintFirstCancellationSeconds/);
-    expect(start({ mintFirstCancellationSeconds: 28 })).not.toThrow();
+    expect(start({ mintFirstCancellationSeconds: 54 })).not.toThrow();
     expect(() => assertMintTiming(defaultConfig())).not.toThrow();
   });
 
