@@ -17,7 +17,29 @@ export interface ChainReader {
   /// The current owner, or null when the token has no owner (never minted, or
   ///  burned). A reader MUST throw only when it could not obtain an answer (an
   ///  RPC failure), so that the verifier can tell "not entitled" from "unknown".
-  ownerOf(contract: Address, tokenId: string): Promise<Address | null>;
+  ///
+  ///  With `block`, the read is taken at that block and at no other: the
+  ///  caller has just asked the node for its newest block and reads there, so
+  ///  that it knows how new the answer is (First issuance at mint needs a
+  ///  read "at a block no older than the block that holds the mint"). A node
+  ///  that cannot answer for that block throws.
+  ownerOf(contract: Address, tokenId: string, block?: bigint): Promise<Address | null>;
+}
+
+/// Reads the newest block and an ERC-1155 balance at a named block.
+///
+///  The ERC-1155 binding's entitlement is a balance, and a pass issued under
+///  it is dated with the block at which its account was read as entitled.
+///  Both come from one read: the head is named, then the balance is read at
+///  it. A loss of entitlement is acted on only when it is read at a block at
+///  or after that date, which is what keeps a node that answers from the past
+///  from retiring a live pass.
+export interface BalanceReader {
+  /// The newest block the node has. Never a `safe` or `finalized` block.
+  head(): Promise<bigint>;
+  /// `balanceOf(account, id)` at exactly `block`. Throws when the node cannot
+  ///  answer for that block (it has not reached it, or no longer keeps it).
+  balanceOf(contract: Address, account: Address, id: string, block: bigint): Promise<bigint>;
 }
 
 const OWNER_OF_ABI = [
@@ -39,13 +61,14 @@ const OWNER_OF_ABI = [
 ///  block by default; the RPC endpoint behind the client is the operator's.
 export function publicClientChainReader(client: PublicClient): ChainReader {
   return {
-    async ownerOf(contract, tokenId) {
+    async ownerOf(contract, tokenId, block) {
       try {
         const owner = await client.readContract({
           address: contract,
           abi: OWNER_OF_ABI,
           functionName: "ownerOf",
           args: [BigInt(tokenId)],
+          ...(block === undefined ? {} : { blockNumber: block }),
         });
         return getAddress(owner);
       } catch (error) {
@@ -58,6 +81,38 @@ export function publicClientChainReader(client: PublicClient): ChainReader {
         }
         throw error;
       }
+    },
+  };
+}
+
+const BALANCE_OF_ABI = [
+  {
+    type: "function",
+    name: "balanceOf",
+    stateMutability: "view",
+    inputs: [
+      { name: "account", type: "address" },
+      { name: "id", type: "uint256" },
+    ],
+    outputs: [{ name: "balance", type: "uint256" }],
+  },
+] as const;
+
+/// Production balance reader: ERC-1155 `balanceOf` through a viem public
+///  client, at the block number the client just reported as its newest.
+export function publicClientBalanceReader(client: PublicClient): BalanceReader {
+  return {
+    head() {
+      return client.getBlockNumber({ cacheTime: 0 });
+    },
+    balanceOf(contract, account, id, block) {
+      return client.readContract({
+        address: contract,
+        abi: BALANCE_OF_ABI,
+        functionName: "balanceOf",
+        args: [account, BigInt(id)],
+        blockNumber: block,
+      });
     },
   };
 }

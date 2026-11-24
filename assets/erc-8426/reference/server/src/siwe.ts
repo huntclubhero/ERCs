@@ -1,7 +1,7 @@
 import { createSiweMessage } from "viem/siwe";
 import { getAddress, type Address } from "viem";
 
-import { assetId, actionUrn, normalizeTokenId } from "./caip.js";
+import { assetId, assetType, actionUrn, normalizeTokenId, type AssetNamespace } from "./caip.js";
 
 export interface ChallengeParams {
   domain: string;
@@ -10,6 +10,8 @@ export interface ChallengeParams {
   chainId: number;
   contract: Address;
   tokenId: string | number | bigint;
+  /// The CAIP-19 namespace of the token resource; ERC-721 when omitted.
+  namespace?: AssetNamespace;
   action: string;
   nonce: string;
   issuedAt: Date;
@@ -43,7 +45,28 @@ export function buildChallengeMessage(params: ChallengeParams): string {
     nonce: params.nonce,
     issuedAt: params.issuedAt,
     expirationTime: params.expirationTime,
-    resources: [assetId(params.chainId, params.contract, tokenId), actionUrn(params.action)],
+    resources: [assetId(params.chainId, params.contract, tokenId, params.namespace), actionUrn(params.action)],
+  });
+}
+
+/// Serialize a mint challenge (First issuance at mint). It uses the same
+///  places as every other challenge with one difference: the token does not
+///  exist yet, so the first resource is the CAIP-19 asset type of the Contract
+///  (chain id and contract address, no token id). The claimed account is the
+///  `address` line, and a mint challenge always names it. The wording mirrors
+///  the specification's second worked example.
+export function buildMintChallengeMessage(params: Omit<ChallengeParams, "tokenId" | "namespace">): string {
+  return createSiweMessage({
+    domain: params.domain,
+    address: getAddress(params.account),
+    statement: `Authorize the ${params.action} action for one new wallet pass token on ${params.domain}.`,
+    uri: params.uri,
+    version: "1",
+    chainId: params.chainId,
+    nonce: params.nonce,
+    issuedAt: params.issuedAt,
+    expirationTime: params.expirationTime,
+    resources: [assetType(params.chainId, params.contract), actionUrn(params.action)],
   });
 }
 

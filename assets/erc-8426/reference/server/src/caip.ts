@@ -28,11 +28,30 @@ export function normalizeTokenId(value: string | number | bigint): TokenId {
   return canonical.toString();
 }
 
-/// Build the CAIP-19 asset id for an ERC-721 token. The contract is
-///  checksummed so the string produced here matches the one recomputed at
-///  verification time byte for byte.
-export function assetId(chainId: number, contract: Address, tokenId: string | number | bigint): string {
-  return `eip155:${chainId}/erc721:${getAddress(contract)}/${normalizeTokenId(tokenId)}`;
+/// The CAIP-19 namespace a token is written under. ERC-721 is the default
+///  everywhere; the ERC-1155 binding names its ids under `erc1155`, and a
+///  proof that names the same contract and id under the other namespace binds
+///  a different asset.
+export type AssetNamespace = "erc721" | "erc1155";
+
+/// Build the CAIP-19 asset id for a token. The contract is checksummed so the
+///  string produced here matches the one recomputed at verification time byte
+///  for byte.
+export function assetId(
+  chainId: number,
+  contract: Address,
+  tokenId: string | number | bigint,
+  namespace: AssetNamespace = "erc721",
+): string {
+  return `eip155:${chainId}/${namespace}:${getAddress(contract)}/${normalizeTokenId(tokenId)}`;
+}
+
+/// Build the CAIP-19 asset type of a Contract: chain id and contract address,
+///  no token id. It is the first resource of a mint challenge, which is signed
+///  before the token exists (First issuance at mint):
+///    - eip155:1/erc721:0x5F9B5a1cdED9d6B3f5E8a2C47B0e13d6A8F4c2e1
+export function assetType(chainId: number, contract: Address): string {
+  return `eip155:${chainId}/erc721:${getAddress(contract)}`;
 }
 
 /// Build the action URN, for example urn:wallet-pass:action:feed.
