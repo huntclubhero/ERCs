@@ -202,7 +202,7 @@ export const MAX_CANCELLATIONS = 6;
 ///     after it is sent;
 ///   - the fee stays under `mintFeeCeilingGwei` (a last cancellation, at the
 ///     ceiling, that the node refuses for a fee below the base fee, or that
-///     is still not included a whole period after it fell due).
+///     is still not included a whole period after a node first took it).
 ///  Pending that outlives this number while the chain is read can only mean
 ///  that one of them does not hold, so such an answer says `delayed` too.
 ///

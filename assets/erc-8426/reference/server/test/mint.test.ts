@@ -1302,6 +1302,29 @@ describe("pending, and how it ends", () => {
     expect(h.chain.mintsSent()).toHaveLength(0);
   });
 
+  it("counts the whole period after the last cancellation from when a node first took it: a minter that could not pay is not delayed the moment it can", async () => {
+    const h = build();
+    h.chain.refuseSends = true;
+    const { again } = await begin(h);
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds * 8));
+    // Each step signs the next cancellation, and the node refuses each.
+    for (let i = 0; i < MAX_CANCELLATIONS; i += 1) {
+      expect((await again()).body).toEqual({ pending: true });
+    }
+    expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(MAX_CANCELLATIONS);
+    // Funded: the cancellation at the fee ceiling reaches a node for the
+    // first time now, long after it fell due.
+    h.chain.refuseSends = false;
+    expect((await again()).body).toEqual({ pending: true });
+    expect(h.chain.sends.map((tx) => tx.attempt)).toEqual([MAX_CANCELLATIONS - 1]);
+    expect((await h.store.all())[0]?.sent.at(-1)?.takenAtMs).toBe(h.clock.now());
+    // Not included a whole period after a node took it: a stated condition.
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds) - 1);
+    expect((await again()).body).toEqual({ pending: true });
+    h.clock.advance(1);
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+  });
+
   it("ends pending with no request at all, when the line is advanced on a timer", async () => {
     const h = build();
     h.chain.holdMints = true;
@@ -1636,10 +1659,10 @@ describe("a repeated mint request", () => {
 
 describe("what an independent review found", () => {
   it("a store write that fails at any point after the mint was sent only delays the answer: the next presentation gets the manifest", async () => {
-    // The updates of one mint, in order: the hash before the send, the
-    // outcome, that the answer issues URLs (before any is issued), and what
-    // the first manifest answer carried.
-    for (const failing of [1, 2, 3, 4]) {
+    // The updates of one mint, in order: the hash before the send, the time
+    // a node took it, the outcome, that the answer issues URLs (before any
+    // is issued), and what the first manifest answer carried.
+    for (const failing of [1, 2, 3, 4, 5]) {
       const h = build();
       h.store.throwOnUpdate = failing;
       const { again } = await begin(h);

@@ -848,6 +848,7 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
       return { delayed: late };
     }
   }
+  const written = next || signedGaps.length > 0 ? { ...record, version: record.version + 1, sent: next ? [...record.sent, next] : record.sent } : record;
   // The newest cancellation on record at each reopened nonce goes out first:
   // the mint lands only behind them.
   let gapVerdict: Verdict = { delayed: false };
@@ -859,7 +860,7 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
       gapVerdict = { delayed: gapVerdict.delayed || (found?.delayed ?? false), ...(gapVerdict.unpaid || found?.unpaid ? { unpaid: true } : {}) };
     }
   }
-  const own = await sendOwn(record, chain, next, cancelled, periods, late);
+  const own = await sendOwn(written, deps, nowMs, next, cancelled, late);
   return { delayed: own.delayed || gapVerdict.delayed, ...(own.unpaid || gapVerdict.unpaid ? { unpaid: true } : {}) };
 }
 
@@ -902,19 +903,33 @@ async function handOver(chain: MintChain, sent: SentTransaction, last: boolean, 
 /// Hand over the newest thing on record at the record's own nonce: what was
 ///  just signed, or, since a node can forget a transaction it accepted or
 ///  refuse one outright, what was signed before.
-async function sendOwn(record: MintRecord, chain: MintChain, next: SentTransaction | undefined, cancelled: number, periods: number, late: boolean): Promise<Verdict> {
-  const newest = next ?? record.sent[record.sent.length - 1];
+async function sendOwn(record: MintRecord, deps: MintDeps, nowMs: number, next: SentTransaction | undefined, cancelled: number, late: boolean): Promise<Verdict> {
+  const newest = record.sent[record.sent.length - 1];
   if (!newest) {
     return { delayed: late };
   }
-  const refused = await handOver(chain, newest, cancelled + (next?.kind === "cancel" ? 1 : 0) === MAX_CANCELLATIONS, late);
+  const refused = await handOver(deps.mintChain, newest, cancelled + (next?.kind === "cancel" ? 1 : 0) === MAX_CANCELLATIONS, late);
   if (refused) {
     return refused;
   }
-  // The last cancellation offers the fee ceiling. If it has been on its way
-  // for a whole period and the place is still not consumed, the fee is above
-  // the ceiling or the chain is not including transactions.
-  return { delayed: late || (!next && cancelled === MAX_CANCELLATIONS && periods > MAX_CANCELLATIONS) };
+  // A node took it. The first time, that goes on the record: a whole period
+  // after the last cancellation is counted from then, never from when it
+  // fell due (a minter that could not pay sends it late). A write that fails
+  // or finds the record moved is left: the next step writes it again, later,
+  // which only waits longer before saying `delayed`.
+  if (newest.takenAtMs === undefined) {
+    try {
+      await deps.mintStore.update(record.nonce, record.version, { sent: [...record.sent.slice(0, -1), { ...newest, takenAtMs: nowMs }] });
+    } catch {
+      // A store is no stated condition.
+    }
+  }
+  // The last cancellation offers the fee ceiling. If a node took it a whole
+  // period ago and the place is still not consumed, the fee is above the
+  // ceiling or the chain is not including transactions.
+  const takenAtMs = newest.takenAtMs ?? nowMs;
+  const wholePeriod = nowMs - takenAtMs >= deps.config.mintFirstCancellationSeconds * 1000;
+  return { delayed: late || (newest.kind === "cancel" && cancelled === MAX_CANCELLATIONS && wholePeriod) };
 }
 
 /// The highest fee and the highest tip signed among these transactions, or

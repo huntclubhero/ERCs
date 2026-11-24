@@ -78,6 +78,9 @@ export interface SentTransaction {
   hash: Hex;
   raw: Hex;
   fees?: Fees;
+  /// When a node first took it (a send that was not refused and got an
+  ///  answer). A time that runs from its sending runs from here.
+  takenAtMs?: number;
 }
 
 /// A cancellation at a nonce below a record's own.
