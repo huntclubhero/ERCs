@@ -1704,6 +1704,96 @@ describe("a repeated mint request", () => {
     expect(Object.keys((await again()).body).sort()).toEqual(["manifest", "tokenId"]);
   });
 
+  /// Send a repeat while the first answer waits on its write of `field`, and
+  ///  let the first go on once the repeat has read the record and reached the
+  ///  answer. Returns both answers and how many fresh reads were taken.
+  async function repeatDuringWrite(h: H, again: () => request.Test, field: "manifestIssued" | "manifestUrl") {
+    let reads = 0;
+    const ownerOf = h.chain.ownerOf.bind(h.chain);
+    h.chain.ownerOf = async (...args) => {
+      reads += 1;
+      return ownerOf(...args);
+    };
+    let concurrent: Promise<request.Response> | undefined;
+    const update = h.store.update;
+    h.store.update = async (nonce, version, patch) => {
+      const ok = await update(nonce, version, patch);
+      if (field in patch && concurrent === undefined) {
+        // The second presentation of the same proof arrives here and reads
+        // the record as this write left it. The first goes on only once that
+        // read has been taken, without waiting for the second's answer.
+        const get = h.store.get;
+        const read = new Promise<void>((resolve) => {
+          h.store.get = async (key) => {
+            const record = await get(key);
+            resolve();
+            return record;
+          };
+        });
+        concurrent = Promise.resolve(again());
+        await read;
+        h.store.get = get;
+        for (let i = 0; i < 3; i += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+      return ok;
+    };
+    const first = await again();
+    h.store.update = update;
+    expect(concurrent).toBeDefined();
+    return { first, second: await concurrent!, reads: () => reads };
+  }
+
+  it("a repeat that reads the record after it says URLs are being issued, and before they are, gets the answer the first presentation gets", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    const { first, second, reads } = await repeatDuringWrite(h, again, "manifestIssued");
+    expect(Object.keys(first.body).sort()).toEqual(["manifest", "tokenId"]);
+    // Nothing was retired: the URLs were being issued to this very account.
+    // The repeat is answered as the first is, with the same manifest, never
+    // with the token id alone, and the URLs are issued once.
+    expect(second.status).toBe(200);
+    expect(second.body).toEqual(first.body);
+    expect(reads()).toBe(1);
+    expect(h.passStore.lastIssuedTo("1")).toBe(signer.address);
+    expect(h.passStore.getManifest("1").formats.apple).toBe(first.body.manifest.formats.apple);
+  });
+
+  it("a repeat that reads the record after the URLs are issued, and before what the answer carried is written, gets that same manifest", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    const { first, second, reads } = await repeatDuringWrite(h, again, "manifestUrl");
+    expect(Object.keys(first.body).sort()).toEqual(["manifest", "tokenId"]);
+    expect(second.status).toBe(200);
+    expect(second.body).toEqual(first.body);
+    expect(reads()).toBe(1);
+  });
+
+  it("a repeat that arrives after the answer was given takes its own fresh read", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    let reads = 0;
+    const ownerOf = h.chain.ownerOf.bind(h.chain);
+    h.chain.ownerOf = async (...args) => {
+      reads += 1;
+      return ownerOf(...args);
+    };
+    expect(Object.keys((await again()).body).sort()).toEqual(["manifest", "tokenId"]);
+    expect(reads).toBe(1);
+    expect(Object.keys((await again()).body).sort()).toEqual(["manifest", "tokenId"]);
+    expect(reads).toBe(2);
+    // The token moves: the next repeat's own read finds another owner.
+    h.chain.transfer("1", newSigner().address);
+    const moved = await again();
+    expect(reads).toBe(3);
+    expect(moved.status).toBe(403);
+    expect(moved.body.error).toBe("not_owner");
+  });
+
   it("answers as a repeat the same message and pickup value under another signature that verifies for the claimed account", async () => {
     // A contract account: two different signatures validate, a third does not.
     const good = new Set(["0x01", "0x02"]);

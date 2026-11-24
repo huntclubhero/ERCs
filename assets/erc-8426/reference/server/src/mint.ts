@@ -463,9 +463,8 @@ async function standing(record: MintRecord, deps: MintDeps, nowMs: number): Prom
 /// The answer for a mint whose outcome is decided as minted. Read straight
 ///  down: each return has one reason, stated above it.
 async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): Promise<Outcome> {
-  const { config, passStore } = deps;
+  const { config } = deps;
   const tokenId = record.tokenId!;
-  const account = record.account;
   const idOnly: Outcome = { status: 200, body: { tokenId } };
 
   // 1. The repeat window is over. It runs from when the outcome was decided.
@@ -476,6 +475,45 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
   if (nowMs - record.decidedAtMs! > config.mintRepeatWindowSeconds * 1000) {
     return idOnly;
   }
+  return answeringOnce(record, deps, () => answerInWindow(record, deps));
+}
+
+/// The answers inside the repeat window that are being given now, per mint
+///  store and record nonce. The steps below read the pass store, await the
+///  mint store and the chain, then issue URLs: a repeat that read the record
+///  in between could find it half written (the record says URLs are being
+///  issued, and none is yet). So a presentation that arrives while the answer
+///  for its record is being given joins that answer, as the repeat store does
+///  for the other routes: the URLs are issued once, and every presentation in
+///  flight together gets the answer the first one is given. The entry goes
+///  when that answer settles, so a presentation arriving after it takes its
+///  own fresh read.
+const answering = new WeakMap<MintStore, Map<string, Promise<Outcome>>>();
+
+function answeringOnce(record: MintRecord, deps: MintDeps, answer: () => Promise<Outcome>): Promise<Outcome> {
+  let inFlight = answering.get(deps.mintStore);
+  if (inFlight === undefined) {
+    inFlight = new Map();
+    answering.set(deps.mintStore, inFlight);
+  }
+  const joined = inFlight.get(record.nonce);
+  if (joined !== undefined) {
+    return joined;
+  }
+  const map = inFlight;
+  const run = answer().finally(() => {
+    map.delete(record.nonce);
+  });
+  map.set(record.nonce, run);
+  return run;
+}
+
+/// Steps 2 to 6 of the answer for a minted record, inside the repeat window.
+async function answerInWindow(record: MintRecord, deps: MintDeps): Promise<Outcome> {
+  const { config, passStore } = deps;
+  const tokenId = record.tokenId!;
+  const account = record.account;
+  const idOnly: Outcome = { status: 200, body: { tokenId } };
 
   // 2. A manifest request from the account carrying an `acquire` proof for
   //    the token has been answered with the manifest, or the account rotated
