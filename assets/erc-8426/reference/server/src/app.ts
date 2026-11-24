@@ -366,6 +366,24 @@ export function createApp(deps: AppDeps): Express {
         if (last === undefined || !isAddressEqual(last, gate.account)) {
           passStore.rotateOnTransfer(tokenId);
         }
+      } else {
+        // Public configuration: anyone may ask about any id, so nothing is
+        // kept for an id until the chain says it is a token. One that has
+        // no owner (never minted, or burned) has no manifest: 404, and no
+        // capability is minted for it. A read that cannot be taken says
+        // nothing, and is retryable.
+        let owner: Address | null;
+        try {
+          owner = await deps.chain.ownerOf(config.contract, tokenId);
+        } catch {
+          refuse(res, 503, { error: "read_failed" });
+          return;
+        }
+        if (owner === null) {
+          res.setHeader("Cache-Control", "no-store");
+          refuse(res, 404, { error: "unknown_token" });
+          return;
+        }
       }
 
       // Clients MUST NOT durably cache acquisition URLs (Client requirements).

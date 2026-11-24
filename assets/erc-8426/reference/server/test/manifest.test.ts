@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import request from "supertest";
 import type { PrivateKeyAccount } from "viem/accounts";
 
@@ -39,7 +39,8 @@ function presentProof(h: Harness, message: string, signature: string) {
 
 describe("GET /manifest/:tokenId", () => {
   it("serves the manifest to anyone in the public configuration", async () => {
-    const { app, config } = buildHarness({ manifestMode: "public" });
+    const { app, config, chain } = buildHarness({ manifestMode: "public" });
+    chain.setOwner(config.contract, TOKEN_ID, newSigner().address);
 
     const res = await request(app).get(`/manifest/${TOKEN_ID}`);
 
@@ -50,6 +51,29 @@ describe("GET /manifest/:tokenId", () => {
     expect(res.body.formats.apple).toContain(`${config.baseUrl}/passes/apple/`);
     expect(res.body.formats.google).toContain(`${config.baseUrl}/passes/google/`);
     expect(Number.isInteger(res.body.updatedAt)).toBe(true);
+  });
+
+  it("answers 404 and keeps nothing for a token with no owner in the public configuration: anonymous requests never grow the store", async () => {
+    const h = buildHarness({ manifestMode: "public" });
+    const getManifest = vi.spyOn(h.passStore, "getManifest");
+    const res = await request(h.app).get("/manifest/987654321987654321");
+    expect([res.status, res.body]).toEqual([404, { error: "unknown_token" }]);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(getManifest).not.toHaveBeenCalled();
+    // The token is minted: from then on it is served.
+    h.chain.setOwner(h.config.contract, "987654321987654321", newSigner().address);
+    expect((await request(h.app).get("/manifest/987654321987654321")).status).toBe(200);
+    expect(getManifest).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers a failed ownership read in the public configuration as read_failed, with Retry-After, and keeps nothing", async () => {
+    const h = buildHarness({ manifestMode: "public" });
+    h.chain.setOwner(h.config.contract, TOKEN_ID, newSigner().address);
+    const getManifest = vi.spyOn(h.passStore, "getManifest");
+    h.chain.failReads(true);
+    const res = await request(h.app).get(`/manifest/${TOKEN_ID}`);
+    expect([res.status, res.body, res.headers["retry-after"]]).toEqual([503, { error: "read_failed" }, "5"]);
+    expect(getManifest).not.toHaveBeenCalled();
   });
 
   it("refuses a gated manifest without a control proof", async () => {
