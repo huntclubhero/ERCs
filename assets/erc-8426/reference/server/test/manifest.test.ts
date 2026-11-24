@@ -296,6 +296,23 @@ describe("GET /manifest/:tokenId", () => {
     expect(out.body.formats).toBeUndefined();
   });
 
+  it("refuses a repeated manifest request as nonce_invalid and never answers it from a record", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    const account = newSigner();
+    h.chain.setOwner(h.config.contract, TOKEN_ID, account.address);
+    const first = await claimManifest(h, account);
+    expect(first.res.status).toBe(200);
+    const url = new URL(first.res.body.formats.apple as string).pathname;
+    // The identical request again, at once and inside any repeat window: the
+    // proof is single-use, and no earlier outcome is replayed.
+    for (let i = 0; i < 2; i += 1) {
+      const repeat = await presentProof(h, first.message, first.signature);
+      expect([repeat.status, repeat.body.error, repeat.body.formats]).toEqual([401, "nonce_invalid", undefined]);
+    }
+    // Nothing was issued or rotated by the repeats: the first URLs still resolve.
+    expect((await request(h.app).get(url)).status).toBe(200);
+  });
+
   it("carries the challenge URI on every 401 from the gated path", async () => {
     const h = buildHarness({ manifestMode: "gated" });
     const account = newSigner();
