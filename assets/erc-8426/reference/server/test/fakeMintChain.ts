@@ -285,21 +285,29 @@ export class FakeMintChain implements MintChain, ChainReader {
 ///     store that is down, or a server that dies at that write, would.
 ///   - `silentUpdates`: every update answers "nothing written" and writes
 ///     nothing.
+///
+///  `refusedUpdates` counts every update answered "nothing written", silent or
+///  honest. A caller that puts the same refused write again and again is cut
+///  off with a throw at the fiftieth time, so that it shows up as a count in
+///  a failed test, by name, and not as a suite that hangs.
 export interface FlakyMintStore extends MintStore {
   throwCommits: number;
   throwUpdates: number;
   silentUpdates: boolean;
+  refusedUpdates: number;
   commits: CommitInput[];
   all(): Promise<MintRecord[]>;
 }
 
 export function flaky(inner: MintStore): FlakyMintStore {
   const nonces = new Set<string>();
+  const refused = new Map<string, number>();
   const store: FlakyMintStore = {
     ...inner,
     throwCommits: 0,
     throwUpdates: 0,
     silentUpdates: false,
+    refusedUpdates: 0,
     commits: [],
     async commit(input) {
       if (store.throwCommits > 0) {
@@ -315,10 +323,16 @@ export function flaky(inner: MintStore): FlakyMintStore {
         store.throwUpdates -= 1;
         throw new Error("store unavailable");
       }
-      if (store.silentUpdates) {
-        return false;
+      const written = store.silentUpdates ? false : await inner.update(nonce, version, patch);
+      if (!written) {
+        store.refusedUpdates += 1;
+        const write = `${nonce}:${version}`;
+        refused.set(write, (refused.get(write) ?? 0) + 1);
+        if (refused.get(write)! >= 50) {
+          throw new Error("the same refused write was put again and again");
+        }
       }
-      return inner.update(nonce, version, patch);
+      return written;
     },
     async all() {
       const records: MintRecord[] = [];

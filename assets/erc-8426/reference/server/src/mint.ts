@@ -109,11 +109,11 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   const now = deps.now ?? Date.now;
 
   let records = await store.byAccount(input.account);
-  const last = records.filter((r) => r.state === "open").pop();
-  if (last) {
+  const places = records.filter((r) => r.state === "open").map((r) => r.txNonce!);
+  if (places.length > 0) {
     // Say where the account's mints stand now, not where they stood when
     // someone last asked.
-    await advanceLine(deps, last.txNonce);
+    await advanceLine(deps, places.reduce((a, b) => (a > b ? a : b)));
     records = await store.byAccount(input.account);
   }
 

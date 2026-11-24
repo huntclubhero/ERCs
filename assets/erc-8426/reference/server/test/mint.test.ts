@@ -693,6 +693,8 @@ describe("pending, and how it ends", () => {
     const { first, again } = await begin(h);
     expect(first.status).toBe(202);
     expect(first.body).toEqual({ pending: true });
+    // Asked once, answered "nothing written", and left at that.
+    expect(h.store.refusedUpdates).toBe(1);
     expect(h.chain.sends).toHaveLength(0);
     h.store.silentUpdates = false;
     expect((await again()).status).toBe(202);
@@ -726,6 +728,8 @@ describe("pending, and how it ends", () => {
     expect(answers.map((res) => res.status)).toEqual([202, 202]);
     expect(h.store.commits).toHaveLength(2);
     expect(await h.store.all()).toHaveLength(1);
+    // The worker that lost a write is told so at most once, and leaves it.
+    expect(h.store.refusedUpdates).toBeLessThanOrEqual(1);
     expect(h.chain.mintsSent()).toHaveLength(1);
     settle(h);
     const after = await Promise.all(workers.map((app) => present(app, proof, pickup)));
