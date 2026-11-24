@@ -619,6 +619,9 @@ export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolea
   // The place of the pending record just before this one in the line: the
   // nonces between the two are no pending record's.
   let before: bigint | undefined;
+  // A place ahead whose minter cannot pay holds up every place behind it,
+  // and the time that costs them ran out on the server too.
+  let aheadUnpaid = false;
   for (const record of line) {
     if (upTo !== undefined && record.txNonce! > upTo) {
       break;
@@ -627,7 +630,7 @@ export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolea
     before = record.txNonce;
     let verdict: Verdict;
     try {
-      verdict = await advance(record, deps, nowMs, gapFrom);
+      verdict = await advance(record, deps, nowMs, gapFrom, aheadUnpaid);
     } catch (error) {
       // Still pending. The next request or the next tick tries again.
       verdict = { delayed: error instanceof NodeUnanswered };
@@ -636,8 +639,11 @@ export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolea
     // `unpaid` holds from a refusal for lack of funds until a node takes a
     // send at the record's nonce again; a step that sent nothing changes it
     // not.
+    // A place behind one that cannot pay is marked so too, and its time runs
+    // again once neither holds.
     const wasUnpaid = record.verdict?.unpaid === true;
-    const unpaid = verdict.unpaid === true || (wasUnpaid && verdict.taken !== true);
+    const unpaid: boolean = aheadUnpaid || verdict.unpaid === true || (wasUnpaid && verdict.taken !== true);
+    aheadUnpaid = unpaid;
     await writeVerdict(deps, record, { delayed, ...(unpaid ? { unpaid: true as const } : {}) }, nowMs);
   }
   return delayed;
@@ -685,7 +691,7 @@ async function writeVerdict(deps: MintDeps, record: MintRecord, verdict: { delay
 ///  that it wrote nothing, somebody else moved the record, and this step ends
 ///  there. It is never repeated in a loop; the caller answers with where the
 ///  mint stands. Returns the record's verdict.
-async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFrom: bigint): Promise<Verdict> {
+async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFrom: bigint, aheadUnpaid: boolean): Promise<Verdict> {
   // The record names the account its mint is sent from. A record of another
   // minter account is not on this line, and nothing is concluded about it.
   if (!isAddressEqual(record.minter!, deps.mintChain.minter)) {
@@ -705,7 +711,7 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFro
   // the chain answers can only mean a stated condition does not hold, unless
   // the time ran out on a minter that could not pay (no condition, and no
   // `delayed`: the time is the server's to keep).
-  const late = pastDocumentedTime(record, deps.config, nowMs);
+  const late = !aheadUnpaid && pastDocumentedTime(record, deps.config, nowMs);
   switch (said.outcome) {
     case "minted":
       await deps.mintStore.update(
@@ -724,7 +730,7 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFro
     case "not_deep_yet":
       return { delayed: late };
     case "nothing_mined":
-      return sendNext(record, deps, nowMs, late, said.count > gapFrom ? said.count : gapFrom);
+      return sendNext(record, deps, nowMs, late, said.count > gapFrom ? said.count : gapFrom, aheadUnpaid);
   }
 }
 
@@ -848,7 +854,7 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
 ///  gets a cancellation on the record's own schedule (not before the first
 ///  falls due, so an operator's own transaction can come back first),
 ///  recorded before it is sent. Returns the record's verdict.
-async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late: boolean, gapFrom: bigint): Promise<Verdict> {
+async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late: boolean, gapFrom: bigint, aheadUnpaid: boolean): Promise<Verdict> {
   const { config, mintChain: chain, mintStore: store } = deps;
   const txNonce = record.txNonce!;
   const cancelled = record.sent.filter((s) => s.kind === "cancel").length;
@@ -899,7 +905,7 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
       gapVerdict = { delayed: gapVerdict.delayed || (found?.delayed ?? false), ...(gapVerdict.unpaid || found?.unpaid ? { unpaid: true } : {}) };
     }
   }
-  const own = await sendOwn(written, deps, nowMs, next, cancelled, late);
+  const own = await sendOwn(written, deps, nowMs, next, cancelled, late, aheadUnpaid);
   return { delayed: own.delayed || gapVerdict.delayed, ...(own.unpaid || gapVerdict.unpaid ? { unpaid: true } : {}), ...(own.taken ? { taken: true } : {}) };
 }
 
@@ -942,7 +948,15 @@ async function handOver(chain: MintChain, sent: SentTransaction, last: boolean, 
 /// Hand over the newest thing on record at the record's own nonce: what was
 ///  just signed, or, since a node can forget a transaction it accepted or
 ///  refuse one outright, what was signed before.
-async function sendOwn(record: MintRecord, deps: MintDeps, nowMs: number, next: SentTransaction | undefined, cancelled: number, late: boolean): Promise<Verdict> {
+async function sendOwn(
+  record: MintRecord,
+  deps: MintDeps,
+  nowMs: number,
+  next: SentTransaction | undefined,
+  cancelled: number,
+  late: boolean,
+  aheadUnpaid: boolean,
+): Promise<Verdict> {
   const newest = record.sent[record.sent.length - 1];
   if (!newest) {
     return { delayed: late };
@@ -966,9 +980,9 @@ async function sendOwn(record: MintRecord, deps: MintDeps, nowMs: number, next: 
   // The last cancellation offers the fee ceiling. If a node took it a whole
   // period ago and the place is still not consumed, the fee is above the
   // ceiling or the chain is not including transactions, unless what holds
-  // it up is a minter that cannot pay: then the period runs from when that
-  // ended (`paidSinceMs`).
-  const excused = record.verdict?.unpaid === true;
+  // it up is a minter that cannot pay, at this place or one ahead: then the
+  // period runs from when that ended (`paidSinceMs`).
+  const excused = aheadUnpaid || record.verdict?.unpaid === true;
   const sinceMs = Math.max(newest.takenAtMs ?? nowMs, record.paidSinceMs ?? 0);
   const wholePeriod = nowMs - sinceMs >= deps.config.mintFirstCancellationSeconds * 1000;
   return { delayed: late || (!excused && newest.kind === "cancel" && cancelled === MAX_CANCELLATIONS && wholePeriod), taken: true };

@@ -10,7 +10,7 @@ import { createNonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
 import { createMintStore, type MintStore } from "../src/mintStore.js";
-import { mintedTokenIds } from "../src/mintChain.js";
+import { mintedTokenIds, SendRefused } from "../src/mintChain.js";
 import { advanceLine, pickupHashOf, type MintDeps } from "../src/mint.js";
 import { buildMintChallengeMessage } from "../src/siwe.js";
 import { createApp } from "../src/app.js";
@@ -1381,6 +1381,37 @@ describe("pending, and how it ends", () => {
     expect((await again()).body).toEqual({ pending: true });
     h.clock.advance(1);
     expect((await again()).body).toEqual({ pending: true, delayed: true });
+  });
+
+  it("does not say delayed for a mint queued behind one whose minter cannot pay: the time the line ahead could not pay is excused behind it too", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    const ahead = await begin(h);
+    h.clock.advance(seconds(60));
+    const behind = await begin(h);
+    const [first] = await h.store.all();
+    // The node refuses, for lack of funds, the higher fees of the
+    // cancellations at the first place, and takes everything at the second.
+    const send = h.chain.send.bind(h.chain);
+    h.chain.send = async (raw) => {
+      const tx = JSON.parse(Buffer.from(raw.slice(2), "hex").toString("utf8")) as { kind: string; nonce: string };
+      if (tx.kind === "cancel" && BigInt(tx.nonce) === first!.txNonce) {
+        throw new SendRefused("insufficient funds for gas * price + value");
+      }
+      return send(raw);
+    };
+    const startMs = h.clock.now();
+    while (h.clock.now() - startMs < seconds(documentedTime(h.config) + 300)) {
+      h.clock.advance(seconds(MINT_LINE_TIMER_SECONDS));
+      expect((await behind.again()).body).toEqual({ pending: true });
+      expect((await getChallenge(h, behind.signer.address)).body).toEqual({ pending: true, tokenIds: [] });
+    }
+    expect((await ahead.again()).body).toEqual({ pending: true });
+    // The minter can pay again: the time runs from here for both places.
+    h.chain.send = send;
+    expect((await behind.again()).body).toEqual({ pending: true });
+    h.clock.advance(seconds(documentedTime(h.config)) + 1);
+    expect((await behind.again()).body).toEqual({ pending: true, delayed: true });
   });
 
   it("ends pending with no request at all, when the line is advanced on a timer", async () => {
