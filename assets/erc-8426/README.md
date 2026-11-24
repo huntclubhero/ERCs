@@ -2,7 +2,7 @@
 
 | Path | Contents |
 | --- | --- |
-| [`reference/`](./reference/README.md) | Reference implementation (CC0): a minimal ERC-721 implementing `IERC721WalletPass` with Foundry tests, and an off-chain server implementing the challenge floor, both manifest configurations, and capability URL rotation, with vitest tests. |
+| [`reference/`](./reference/README.md) | Reference implementation (CC0): a minimal ERC-721 implementing `IERC721WalletPass` and a minimal ERC-1155 implementing the same interface under the ERC-1155 binding, with Foundry tests, and an off-chain server implementing the challenge floor, both manifest configurations, capability URL rotation, the mint endpoint of First issuance at mint, and the ERC-1155 binding's entitlement and retirement, with vitest tests. |
 | [`implementation-notes.md`](./implementation-notes.md) | Non-normative appendix of platform notes: the Apple Wallet and Google Wallet behavior that shaped the requirements (push, notifications, shared objects, superseded passes, field limits), as met by one production deployment, and the lessons it learned. Names no product. |
 
 ## Running the reference tests
@@ -24,4 +24,4 @@ npm install
 npx vitest run
 ```
 
-Expected: 16 contract tests and 63 server tests pass.
+Expected: 34 contract tests and 127 server tests pass.
