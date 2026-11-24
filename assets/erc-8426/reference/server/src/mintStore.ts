@@ -80,6 +80,11 @@ export interface SentTransaction {
   fees?: Fees;
 }
 
+/// A cancellation at a nonce below a record's own.
+export interface GapTransaction extends SentTransaction {
+  txNonce: bigint;
+}
+
 export interface MintRecord {
   /// The challenge nonce of the proof: the record's key.
   nonce: string;
@@ -109,6 +114,11 @@ export interface MintRecord {
   sinceBlock?: bigint;
   /// Everything sent at `txNonce`, each recorded before it is sent.
   sent: SentTransaction[];
+  /// Cancellations sent at a nonce below `txNonce` that no pending record
+  ///  holds (a reorganization reopened it), each recorded before it is
+  ///  sent. The mint can only land once every such nonce is consumed, so its
+  ///  outcome, decided at its own nonce, is decided only after these settle.
+  gaps?: GapTransaction[];
   /// Taken from the chain when the outcome is decided, never earlier: the
   ///  token of a mint that minted one, or every token of one that minted more.
   tokenId?: string;
@@ -208,7 +218,12 @@ export function createMintStore(): MintStore {
   const records = new Map<string, MintRecord>();
 
   // Callers get copies, so a record changes only through `update`.
-  const copy = (record: MintRecord): MintRecord => ({ ...record, sent: [...record.sent], ...(record.tokenIds ? { tokenIds: [...record.tokenIds] } : {}) });
+  const copy = (record: MintRecord): MintRecord => ({
+    ...record,
+    sent: [...record.sent],
+    ...(record.gaps ? { gaps: [...record.gaps] } : {}),
+    ...(record.tokenIds ? { tokenIds: [...record.tokenIds] } : {}),
+  });
   const all = () => [...records.values()];
 
   return {

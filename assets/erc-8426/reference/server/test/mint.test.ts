@@ -1193,6 +1193,39 @@ describe("pending, and how it ends", () => {
     expect(h.chain.mintsSent()).toHaveLength(1);
   });
 
+  it("cancels a nonce below the record's place that no record holds, which a reorganization reopened: recorded before it is sent, once the record's first cancellation falls due, and the mint ends within the documented time", async () => {
+    const h = build();
+    // An operator's transaction at nonce 0, in block 1: the record takes 1.
+    h.chain.useMinterNonce(1);
+    const { again } = await begin(h);
+    const startMs = h.clock.now();
+    expect((await h.store.all())[0]?.txNonce).toBe(1n);
+    // Block 1 is replaced, and the operator's transaction is not in it.
+    h.chain.reorganize(1, () => []);
+    expect((await again()).body).toEqual({ pending: true });
+    // Before the first cancellation falls due, nothing is sent at nonce 0:
+    // the operator's own transaction may still come back.
+    expect(h.chain.sends.filter((tx) => tx.nonce === 0n)).toHaveLength(0);
+    const onRecord: boolean[] = [];
+    h.chain.onSend = async (hash) => {
+      const record = (await h.store.all())[0]!;
+      onRecord.push([...record.sent, ...(record.gaps ?? [])].some((sent) => sent.hash === hash));
+    };
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
+    await again();
+    expect(h.chain.sends.filter((tx) => tx.nonce === 0n).map((tx) => tx.kind)).toEqual(["cancel"]);
+    expect(onRecord.length > 0 && onRecord.every(Boolean)).toBe(true);
+    let res = await again();
+    for (let step = 0; step < 10 && res.status === 202; step += 1) {
+      h.chain.mine(1);
+      h.clock.advance(seconds(h.config.mintBlockSeconds));
+      res = await again();
+    }
+    expect([res.status, res.body]).toEqual([409, { error: "not_minted" }]);
+    expect(h.clock.now() - startMs <= seconds(documentedTime(h.config))).toBe(true);
+    expect(h.chain.settledNonces).toContain(0n);
+  });
+
   it("ends a mint queued behind a stuck one: the bound on pending holds for every place in the line", async () => {
     const h = build();
     h.chain.holdMints = true;

@@ -6,7 +6,7 @@ import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassManifest, PassStore } from "./passStore.js";
 import { mintedTokenIds, SendRefused, sendWasAnswered, type Fees, type MintChain } from "./mintChain.js";
-import { mintsCountedIn, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
+import { mintsCountedIn, type GapTransaction, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
 import { buildMintChallengeMessage, generateSiweNonce, parseSiweMessage } from "./siwe.js";
@@ -602,13 +602,18 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
 export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolean> {
   const nowMs = (deps.now ?? Date.now)();
   let delayed = false;
+  // The place of the pending record just before this one in the line: the
+  // nonces between the two are no pending record's.
+  let before: bigint | undefined;
   for (const record of await deps.mintStore.open()) {
     if (upTo !== undefined && record.txNonce! > upTo) {
       break;
     }
+    const gapFrom = before === undefined ? 0n : before + 1n;
+    before = record.txNonce;
     let verdict: Verdict;
     try {
-      verdict = await advance(record, deps, nowMs);
+      verdict = await advance(record, deps, nowMs, gapFrom);
     } catch (error) {
       // Still pending. The next request or the next tick tries again.
       verdict = { delayed: error instanceof NodeUnanswered };
@@ -647,7 +652,7 @@ async function writeVerdict(deps: MintDeps, record: MintRecord, verdict: { delay
 ///  that it wrote nothing, somebody else moved the record, and this step ends
 ///  there. It is never repeated in a loop; the caller answers with where the
 ///  mint stands. Returns the record's verdict.
-async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promise<Verdict> {
+async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFrom: bigint): Promise<Verdict> {
   // The record names the account its mint is sent from. A record of another
   // minter account is not on this line, and nothing is concluded about it.
   if (!isAddressEqual(record.minter!, deps.mintChain.minter)) {
@@ -677,16 +682,24 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
           ? { state: "minted", tokenId: said.tokenIds[0], mintBlock: said.block, decidedAtMs: nowMs }
           : { state: "minted_several", tokenIds: said.tokenIds, mintBlock: said.block, decidedAtMs: nowMs },
       );
-      deps.mintChain.settled?.(record.txNonce!);
+      settle(record, deps);
       return { delayed: false };
     case "not_minted":
       await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" });
-      deps.mintChain.settled?.(record.txNonce!);
+      settle(record, deps);
       return { delayed: false };
     case "not_deep_yet":
       return { delayed: late };
     case "nothing_mined":
-      return sendNext(record, deps, nowMs, late);
+      return sendNext(record, deps, nowMs, late, said.count > gapFrom ? said.count : gapFrom);
+  }
+}
+
+/// The outcome at the record's nonce is decided, and with it at every nonce
+///  below it that the record cancelled: nothing kept for them is needed.
+function settle(record: MintRecord, deps: MintDeps): void {
+  for (const txNonce of new Set([record.txNonce!, ...(record.gaps ?? []).map((gap) => gap.txNonce)])) {
+    deps.mintChain.settled?.(txNonce);
   }
 }
 
@@ -708,12 +721,13 @@ function pastDocumentedTime(record: MintRecord, config: ServerConfig, nowMs: num
 /// What the chain says became of a record's place in the minter's line.
 ///   - "not_deep_yet": the transaction nonce is consumed, and what consumed it
 ///     is not yet the stated depth deep.
-///   - "nothing_mined": the transaction nonce is not consumed.
+///   - "nothing_mined": the transaction nonce is not consumed; `count` is
+///     the minter's count at the head, the lowest nonce not consumed.
 type ChainSays =
   | { outcome: "minted"; tokenIds: string[]; block: bigint }
   | { outcome: "not_minted" }
   | { outcome: "not_deep_yet" }
-  | { outcome: "nothing_mined" };
+  | { outcome: "nothing_mined"; count: bigint };
 
 /// Ask the chain. The record says where to look; the chain decides. Every
 ///  conclusion here rests on reads that answered: a read that throws leaves
@@ -749,8 +763,9 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
 
   // No receipt for anything on the record. The minter's own count says
   // whether the place is consumed all the same.
-  if ((await chain.nonceAt(head)) <= txNonce) {
-    return { outcome: "nothing_mined" };
+  const count = await chain.nonceAt(head);
+  if (count <= txNonce) {
+    return { outcome: "nothing_mined", count };
   }
 
   // Consumed, by a transaction the record does not name (the operator sent
@@ -786,9 +801,15 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
 /// What to send next for a record whose place is not consumed: the mint
 ///  itself, or, `mintFirstCancellationSeconds` after the record was written,
 ///  a cancellation, and another at a higher fee each time that passes again.
-///  `late` says pending has outlived the documented time. Returns the
-///  record's verdict.
-async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late: boolean): Promise<Verdict> {
+///  `late` says pending has outlived the documented time. `gapFrom` is the
+///  lowest nonce below the record's own that is neither consumed nor held by
+///  a pending record: every nonce from it up to the record's own is one that
+///  a reorganization reopened (the place was taken above the count that
+///  included it), and the mint can only land once each is consumed. Each
+///  gets a cancellation on the record's own schedule (not before the first
+///  falls due, so an operator's own transaction can come back first),
+///  recorded before it is sent. Returns the record's verdict.
+async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late: boolean, gapFrom: bigint): Promise<Verdict> {
   const { config, mintChain: chain, mintStore: store } = deps;
   const txNonce = record.txNonce!;
   const cancelled = record.sent.filter((s) => s.kind === "cancel").length;
@@ -805,23 +826,50 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
   } else if (record.sent.length === 0) {
     next = { kind: "mint", ...(await node(() => chain.signMint(record.account, txNonce, record.gas!))) };
   }
-  if (next) {
+  const gaps = [...(record.gaps ?? [])];
+  const signedGaps: GapTransaction[] = [];
+  for (let gapNonce = gapFrom; gapNonce < txNonce && due > 0; gapNonce += 1n) {
+    const at = gaps.filter((gap) => gap.txNonce === gapNonce);
+    if (at.length < due) {
+      const attempt = at.length;
+      signedGaps.push({ txNonce: gapNonce, kind: "cancel", ...(await node(() => chain.signCancel(gapNonce, attempt, highestFees(at)))) });
+    }
+  }
+  gaps.push(...signedGaps);
+  if (next || signedGaps.length > 0) {
     // "It MUST record the hash of every transaction ... it sends at that
     // transaction nonce, a replacement or a cancellation included, each
     // before it is sent."
-    if (!(await store.update(record.nonce, record.version, { sent: [...record.sent, next] }))) {
+    const patch: Partial<MintRecord> = { sent: next ? [...record.sent, next] : record.sent };
+    if (signedGaps.length > 0) {
+      patch.gaps = gaps;
+    }
+    if (!(await store.update(record.nonce, record.version, patch))) {
       return { delayed: late };
     }
   }
-  // Hand over the newest thing on record: what was just signed, or, since a
-  // node can forget a transaction it accepted or refuse one outright, what
-  // was signed before, at the same transaction nonce.
-  const newest = next ?? record.sent[record.sent.length - 1];
-  if (!newest) {
-    return { delayed: late };
+  // The newest cancellation on record at each reopened nonce goes out first:
+  // the mint lands only behind them.
+  let gapVerdict: Verdict = { delayed: false };
+  for (let gapNonce = gapFrom; gapNonce < txNonce; gapNonce += 1n) {
+    const at = gaps.filter((gap) => gap.txNonce === gapNonce);
+    const newestGap = at[at.length - 1];
+    if (newestGap) {
+      const found = await handOver(chain, newestGap, at.length === MAX_CANCELLATIONS, late);
+      gapVerdict = { delayed: gapVerdict.delayed || (found?.delayed ?? false), ...(gapVerdict.unpaid || found?.unpaid ? { unpaid: true } : {}) };
+    }
   }
+  const own = await sendOwn(record, chain, next, cancelled, periods, late);
+  return { delayed: own.delayed || gapVerdict.delayed, ...(own.unpaid || gapVerdict.unpaid ? { unpaid: true } : {}) };
+}
+
+/// Hand one signed transaction to the node. Returns undefined where the node
+///  took it, or the verdict its refusal gives. `last` says it is the last
+///  cancellation, at the fee ceiling.
+async function handOver(chain: MintChain, sent: SentTransaction, last: boolean, late: boolean): Promise<Verdict | undefined> {
   try {
-    await chain.send(newest.raw);
+    await chain.send(sent.raw);
+    return undefined;
   } catch (error) {
     // A send the node refused outright, for lack of funds for example, is
     // not a sent mint, and an empty minter is no stated condition: no
@@ -837,7 +885,7 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
       if (!error.fee) {
         return { delayed: false, unpaid: true };
       }
-      return { delayed: late || (newest.kind === "cancel" && cancelled + (next ? 1 : 0) === MAX_CANCELLATIONS) };
+      return { delayed: late || (sent.kind === "cancel" && last) };
     }
     // A node that answered it holds or has mined something at this nonce
     // ("nonce too low", "replacement transaction underpriced", "already
@@ -848,6 +896,20 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late:
     }
     // Otherwise the node did not answer: a stated condition.
     return { delayed: true };
+  }
+}
+
+/// Hand over the newest thing on record at the record's own nonce: what was
+///  just signed, or, since a node can forget a transaction it accepted or
+///  refuse one outright, what was signed before.
+async function sendOwn(record: MintRecord, chain: MintChain, next: SentTransaction | undefined, cancelled: number, periods: number, late: boolean): Promise<Verdict> {
+  const newest = next ?? record.sent[record.sent.length - 1];
+  if (!newest) {
+    return { delayed: late };
+  }
+  const refused = await handOver(chain, newest, cancelled + (next?.kind === "cancel" ? 1 : 0) === MAX_CANCELLATIONS, late);
+  if (refused) {
+    return refused;
   }
   // The last cancellation offers the fee ceiling. If it has been on its way
   // for a whole period and the place is still not consumed, the fee is above
