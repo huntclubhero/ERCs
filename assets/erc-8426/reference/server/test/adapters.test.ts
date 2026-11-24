@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { createPublicClient, custom, getAddress, http, HttpRequestError, parseGwei, parseTransaction, TimeoutError, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
-import { MAX_CANCELLATIONS, publicClientMintChain, SendRefused } from "../src/mintChain.js";
+import { MAX_CANCELLATIONS, publicClientMintChain, SendAnswered, SendRefused } from "../src/mintChain.js";
 import { publicClientChainReader } from "../src/chainReader.js";
 import { publicClientSignatureVerifier, VerifierUnavailable } from "../src/verifiers.js";
 
@@ -89,9 +89,18 @@ describe("the production mint chain: a send the node refused, in the words nodes
   });
 
   it("does not call a node error or a lost answer a refusal: it is not known whether a node took the transaction", async () => {
-    for (const unknown of [rpcError(-32603, "Internal error"), new HttpRequestError({ url: "http://node", details: "fetch failed" }), rpcError(-32000, "nonce too low")]) {
+    for (const unknown of [rpcError(-32603, "Internal error"), new HttpRequestError({ url: "http://node", details: "fetch failed" })]) {
       const outcome = await send(unknown);
       expect(outcome).toBeInstanceOf(Error);
+      expect(outcome).not.toBeInstanceOf(SendRefused);
+      expect(outcome).not.toBeInstanceOf(SendAnswered);
+    }
+  });
+
+  it("raises SendAnswered where the node answered that it holds or has mined something at that nonce: an answer, never a lost one", async () => {
+    for (const words of ["nonce too low: next nonce 5, tx nonce 4", "replacement transaction underpriced", "transaction underpriced"]) {
+      const outcome = await send(rpcError(-32000, words));
+      expect(outcome).toBeInstanceOf(SendAnswered);
       expect(outcome).not.toBeInstanceOf(SendRefused);
     }
   });

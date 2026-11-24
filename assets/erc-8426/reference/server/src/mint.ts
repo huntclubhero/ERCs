@@ -5,7 +5,7 @@ import type { ServerConfig } from "./config.js";
 import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassManifest, PassStore } from "./passStore.js";
-import { MAX_CANCELLATIONS, mintedTokenIds, SendRefused, type Fees, type MintChain } from "./mintChain.js";
+import { MAX_CANCELLATIONS, mintedTokenIds, SendRefused, sendWasAnswered, type Fees, type MintChain } from "./mintChain.js";
 import { mintsCountedIn, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
@@ -70,7 +70,9 @@ const GAS_HEADROOM = { times: 3n, over: 2n };
 ///  answers" does not hold. Only this, of everything that can throw while the
 ///  line is carried forward, makes the pending answer say `delayed`. A store
 ///  that throws is not a stated condition, and neither is a minter that
-///  cannot pay (`SendRefused`, which is an answer).
+///  cannot pay (`SendRefused`, which is an answer), nor a send the node
+///  answered because it holds or has mined something at that nonce
+///  (`SendAnswered`, see `sendWasAnswered`).
 class NodeUnanswered extends Error {
   constructor(cause: unknown) {
     super("the node did not answer", { cause });
@@ -743,6 +745,13 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
     // the fee is above the ceiling.
     if (error instanceof SendRefused) {
       return error.fee && newest.kind === "cancel" && cancelled + (next ? 1 : 0) === MAX_CANCELLATIONS;
+    }
+    // A node that answered it holds or has mined something at this nonce
+    // ("nonce too low", "replacement transaction underpriced", "already
+    // known") answered: no stated condition. The chain says what consumed the
+    // nonce at the next step.
+    if (sendWasAnswered(error)) {
+      return false;
     }
     // Otherwise the node did not answer: a stated condition.
     return true;

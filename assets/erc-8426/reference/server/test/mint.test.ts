@@ -1029,6 +1029,30 @@ describe("pending, and how it ends", () => {
     expect((await queued.again()).body).toEqual({ pending: true });
   });
 
+  it("does not say delayed for a send the node answered without taking it (nonce too low, replacement underpriced, already known): the node answered", async () => {
+    for (const words of ["nonce too low", "replacement transaction underpriced", "already known", "known transaction: 0xabc"]) {
+      const h = build();
+      const { again } = await begin(h);
+      // The mint lands between the line's read of the minter's count and the
+      // resend, and the node says so, as geth does.
+      h.chain.send = async () => {
+        h.chain.mine(1);
+        throw new Error(words);
+      };
+      const res = await again();
+      expect([words, res.status, res.body]).toEqual([words, 202, { pending: true }]);
+    }
+  });
+
+  it("says delayed for a send that got no answer at all", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    h.chain.send = async () => {
+      throw new Error("fetch failed");
+    };
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+  });
+
   it("a store write that fails while the line is carried forward is not a stated condition: the record stays pending and nothing says delayed", async () => {
     const h = build();
     const { again } = await begin(h);

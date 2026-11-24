@@ -85,7 +85,9 @@ export interface MintChain {
   signCancel(txNonce: bigint, attempt: number, floor?: Fees): Promise<SignedTransaction>;
   /// Hand the signed bytes to the node. Sending bytes the node already has is
   ///  harmless. Throws `SendRefused` when the node definitely did not take
-  ///  them; any other throw means it is not known whether a node took them.
+  ///  them, `SendAnswered` when it answered that it holds or has mined
+  ///  another transaction at that nonce; any other throw means the node did
+  ///  not answer, and it is not known whether a node took them.
   send(raw: Hex): Promise<void>;
   /// The outcome of the transaction with this hash, or null while it is not
   ///  mined. Null is an answer: the node was asked and has no receipt. A read
@@ -131,6 +133,33 @@ export class SendRefused extends Error {
   }
 }
 
+/// Thrown by `send` when the node answered that it did not take the bytes
+///  because it holds, or has mined, another transaction at that nonce: "nonce
+///  too low" (the nonce is consumed), "replacement transaction underpriced"
+///  (something of ours offering more is on its way). The node answered, so
+///  this is no stated condition of the documented time and never makes the
+///  pending answer say `delayed`; what consumed the nonce is read from the
+///  chain as always. ("already known" says the node has these very bytes:
+///  `send` takes that as sent.)
+export class SendAnswered extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SendAnswered";
+  }
+}
+
+/// The words of a node that answered a send without taking it, for a reason
+///  that is an answer: it holds or has mined something at that nonce, or it
+///  has these very bytes.
+const ANSWERED = /nonce too low|transaction underpriced|already known|known transaction|already imported/i;
+
+/// Whether a send that threw was answered by the node (`SendAnswered`, or a
+///  thrown error in the words a node uses for it), as against a send that got
+///  no answer. A `SendRefused` is an answer too, and is told apart first.
+export function sendWasAnswered(error: unknown): boolean {
+  return error instanceof SendAnswered || ANSWERED.test(nodeSaid(error));
+}
+
 /// Most cancellations ever signed for one transaction nonce. Each offers a
 ///  higher fee than the last, and the last offers the fee ceiling itself.
 export const MAX_CANCELLATIONS = 6;
@@ -170,7 +199,7 @@ const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, addres
 ///  words of geth and of anvil; viem gives a raw send no class of its own for
 ///  them, so the words are what there is to go by. "nonce too low" and
 ///  "replacement transaction underpriced" are deliberately not here: they do
-///  not say that nothing of ours is on its way.
+///  not say that nothing of ours is on its way (they are `SendAnswered`).
 const REFUSED = /insufficient funds|max fee per gas less than block base fee|fee cap less than block base fee|intrinsic gas too low|exceeds block gas limit/i;
 
 /// Of those, the words that say the fee offered is below the block's base fee.
@@ -309,6 +338,9 @@ export function publicClientMintChain(
         }
         if (REFUSED.test(said)) {
           throw new SendRefused(said, UNDER_BASE_FEE.test(said));
+        }
+        if (ANSWERED.test(said)) {
+          throw new SendAnswered(said);
         }
         throw error;
       }
