@@ -328,14 +328,17 @@ async function standing(record: MintRecord, deps: MintDeps, nowMs: number): Prom
       break;
   }
   const tokenId = record.tokenId!;
+  const idOnly: Outcome = { status: 200, body: { tokenId } };
 
-  // After the repeat window the proof resolves nothing more: "a later
-  // presentation meets the nonce store", and the token is acquired with an
-  // acquire proof. The window runs from the first answer that carried the
-  // manifest. A mint decided an hour ago whose manifest no answer has carried
-  // is still in progress, so its holder is still served.
-  if (record.manifestAtMs !== undefined && nowMs - record.manifestAtMs > config.mintRepeatWindowSeconds * 1000) {
-    return refusal(401, "nonce_invalid");
+  // The repeat window runs from when the mint's outcome was decided: until
+  // then the request was in progress. After it, a presentation of a proof
+  // this server verified and minted for is never `nonce_invalid`, which
+  // would tell a holder whose mint landed that it failed. It is told which
+  // token was minted, and no more: no manifest, so a whole request captured
+  // and presented late opens nothing, and the pass is acquired under Gated
+  // acquisition with an ordinary acquire proof.
+  if (nowMs - record.decidedAtMs! > config.mintRepeatWindowSeconds * 1000) {
+    return idOnly;
   }
 
   // The fresh read follows the mint, and is taken again for every repeat. It
@@ -359,30 +362,33 @@ async function standing(record: MintRecord, deps: MintDeps, nowMs: number): Prom
   }
 
   // A repeat of a request whose manifest an answer has already carried. It
-  // issues nothing: it receives the same URLs while they are current. "A
-  // repeat MUST NOT carry a manifest once the acquisition URLs that the first
-  // answer carried have been retired, by a rotation or because the account
-  // lost entitlement: it is then answered with `tokenId` and no `manifest`,
-  // and the pass is acquired under Gated acquisition."
-  if (record.manifestAtMs !== undefined) {
+  // issues nothing. It receives the same manifest only while nothing has
+  // happened to the token's passes since: no acquisition through the gated
+  // manifest route, by this account or another, and no rotation. Otherwise
+  // it is answered with the token id and no manifest.
+  if (record.manifestUrl !== undefined) {
     const manifest = passStore.getManifest(tokenId);
-    return manifest.formats.apple === record.manifestUrl ? { status: 200, body: { tokenId, manifest } } : { status: 200, body: { tokenId } };
+    const untouched = passStore.issuanceCount(tokenId) === record.manifestIssuance && manifest.formats.apple === record.manifestUrl;
+    return untouched ? { status: 200, body: { tokenId, manifest } } : idOnly;
+  }
+
+  // No answer has carried the manifest yet. If passes were already issued for
+  // the token, the account acquired it through the gated manifest route in
+  // the meantime (or another account did): the mint proof issues nothing.
+  if (passStore.lastIssuedTo(tokenId) !== undefined) {
+    return idOnly;
   }
 
   // The first answer that carries the manifest. It is the account's first
   // claim of the token under Gated acquisition: URLs are issued to it before
-  // the manifest is returned (see GET /manifest/:tokenId for the same three
-  // lines).
-  const last = passStore.lastIssuedTo(tokenId);
+  // the manifest is returned.
   passStore.recordIssuance(tokenId, record.account);
-  if (last === undefined || !isAddressEqual(last, record.account)) {
-    passStore.rotateOnTransfer(tokenId);
-  }
-  const manifest = passStore.getManifest(tokenId);
-  // The window opens now, and it opens on the record, with the URL this
-  // answer carries, before the answer leaves.
+  const manifest = passStore.rotateOnTransfer(tokenId);
+  // What this answer carries goes on the record before the answer leaves, so
+  // a repeat can tell whether it is still current.
   try {
-    if (!(await store.update(record.nonce, record.version, { manifestAtMs: nowMs, manifestUrl: manifest.formats.apple }))) {
+    const carried = { manifestUrl: manifest.formats.apple, manifestIssuance: passStore.issuanceCount(tokenId) };
+    if (!(await store.update(record.nonce, record.version, carried))) {
       return PENDING;
     }
   } catch {
@@ -449,7 +455,7 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
     await store.update(
       record.nonce,
       record.version,
-      tokenId === null ? { state: "not_minted" } : { state: "minted", tokenId, mintBlock: receipt.blockNumber },
+      tokenId === null ? { state: "not_minted" } : { state: "minted", tokenId, mintBlock: receipt.blockNumber, decidedAtMs: nowMs },
     );
     return;
   }

@@ -868,40 +868,78 @@ describe("pending, and how it ends", () => {
 });
 
 describe("a repeated mint request", () => {
-  it("starts the repeat window at the first answer that carried the manifest, never when the mint was decided", async () => {
+  it("runs the repeat window from when the mint's outcome was decided: inside it the manifest, after it the token id and no manifest", async () => {
     const h = build();
     const { again } = await begin(h);
     settle(h);
-    // The mint is decided while the holder's requests cannot get through.
+    // Decided now, with no request from the holder.
     await advanceLine(h.deps);
     expect((await h.store.all())[0]?.state).toBe("minted");
-    h.clock.advance(seconds(3600));
-    // An hour later the holder is back, and is still owed the manifest.
+    h.clock.advance(seconds(h.config.mintRepeatWindowSeconds - 1));
     const answer = await again();
     expect(answer.status).toBe(200);
     expect(answer.body.manifest.version).toBe(1);
-    // The window is counted from that answer.
-    h.clock.advance(seconds(h.config.mintRepeatWindowSeconds - 1));
-    expect((await again()).body).toEqual(answer.body);
     h.clock.advance(seconds(2));
-    expect((await again()).status).toBe(401);
+    const late = await again();
+    expect(late.status).toBe(200);
+    expect(late.body).toEqual({ tokenId: "1" });
   });
 
-  it("resolves nothing more after the repeat window: the proof meets the nonce store, and the token is acquired with an acquire proof", async () => {
+  it("a holder whose answer was lost for longer than the repeat window gets the token id, then acquires with one acquire proof, with no second mint", async () => {
     const h = build();
     const { signer, again } = await begin(h);
     settle(h);
-    const minted = await again();
-    h.clock.advance(seconds(h.config.mintRepeatWindowSeconds + 1));
+    await advanceLine(h.deps);
+    h.clock.advance(seconds(3600));
+    // Never nonce_invalid: the mint landed, and the holder is told which token.
     const late = await again();
-    expect(late.status).toBe(401);
-    expect(late.body).toEqual({ error: "nonce_invalid", challenge: "https://issuer.example/mint/challenge" });
+    expect(late.status).toBe(200);
+    expect(late.body).toEqual({ tokenId: "1" });
     // Gated acquisition serves the token from here on, as it serves any other.
     const challenge = await request(h.app).get(`/manifest/1/challenge?address=${signer.address}`);
     const message = challenge.body.message as string;
     const acquired = await withProof(request(h.app).get("/manifest/1"), message, await signer.signMessage({ message }));
     expect(acquired.status).toBe(200);
+    expect(acquired.body.version).toBe(1);
+    expect(h.chain.mintsSent()).toHaveLength(1);
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: ["1"] });
+  });
+
+  it("a captured whole request presented after the repeat window gets no manifest", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    const minted = await again();
+    expect(minted.body.manifest.version).toBe(1);
+    h.clock.advance(seconds(h.config.mintRepeatWindowSeconds + 1));
+    // The same message, signature and pickup value, in other hands.
+    const captured = await again();
+    expect(captured.status).toBe(200);
+    expect(captured.body).toEqual({ tokenId: "1" });
+  });
+
+  it("a repeat carries no manifest once the account has acquired the token's pass through the gated manifest route", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    const minted = await again();
+    expect(minted.body.manifest.version).toBe(1);
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${signer.address}`);
+    const message = challenge.body.message as string;
+    const acquired = await withProof(request(h.app).get("/manifest/1"), message, await signer.signMessage({ message }));
     expect(acquired.body).toEqual(minted.body.manifest);
+    expect((await again()).body).toEqual({ tokenId: "1" });
+  });
+
+  it("issues nothing on a mint proof whose account acquired the pass through the gated manifest route before any mint answer carried the manifest", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    await advanceLine(h.deps);
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${signer.address}`);
+    const message = challenge.body.message as string;
+    expect((await withProof(request(h.app).get("/manifest/1"), message, await signer.signMessage({ message }))).status).toBe(200);
+    expect((await again()).body).toEqual({ tokenId: "1" });
   });
 
   it("a repeat after the holder rotated gets the token id and no manifest", async () => {

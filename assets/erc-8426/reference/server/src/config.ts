@@ -104,10 +104,11 @@ export interface ServerConfig {
   ///  operator uses the transaction nonce up by hand.
   mintCancelAfterSeconds: number;
 
-  /// The documented repeat window of a mint request, counted from the first
-  ///  answer that carried the manifest. Short, no longer than a Client needs
-  ///  to retry an answer it lost: a captured request, proof and pickup value
-  ///  together, is good for as long as the window is open.
+  /// The documented repeat window of a mint request, counted from when the
+  ///  mint's outcome was decided. Short, no longer than a Client needs to
+  ///  retry an answer it lost: a captured request, proof and pickup value
+  ///  together, is good for as long as the window is open. After it the
+  ///  answer is the token id with no manifest.
   mintRepeatWindowSeconds: number;
 
   /// Whether a mint challenge request must carry the hash of the Client's

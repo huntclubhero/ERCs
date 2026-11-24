@@ -24,4 +24,4 @@ npm install
 npx vitest run
 ```
 
-Expected: 34 contract tests and 136 server tests pass.
+Expected: 34 contract tests and 139 server tests pass.

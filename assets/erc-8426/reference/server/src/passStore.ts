@@ -62,6 +62,11 @@ export interface PassStore {
   ///  which is what triggers rotation there.
   lastIssuedTo(tokenId: string): Address | undefined;
   recordIssuance(tokenId: string, account: Address): void;
+  /// How many times an issuance was recorded for the token: every gated
+  ///  claim and every rotation on request counts one. The mint endpoint uses
+  ///  it to tell whether anything was issued for a token since its own first
+  ///  answer.
+  issuanceCount(tokenId: string): number;
 }
 
 interface TokenPasses {
@@ -108,6 +113,8 @@ export function createPassStore(config: ServerConfig, now: () => number = Date.n
   const actionBindings = new Map<string, ActionBinding>();
   // tokenId -> the account passes were last issued to (gated configuration).
   const issuedTo = new Map<string, Address>();
+  // tokenId -> how many issuances were recorded for it.
+  const issuances = new Map<string, number>();
 
   // Mint fresh capability tokens. `updatedAt` is the manifest's content
   // freshness timestamp and says nothing about acquisition URL validity, so a
@@ -197,7 +204,13 @@ export function createPassStore(config: ServerConfig, now: () => number = Date.n
     },
 
     recordIssuance(tokenId, account) {
-      issuedTo.set(normalizeTokenId(tokenId), getAddress(account));
+      const id = normalizeTokenId(tokenId);
+      issuedTo.set(id, getAddress(account));
+      issuances.set(id, (issuances.get(id) ?? 0) + 1);
+    },
+
+    issuanceCount(tokenId) {
+      return issuances.get(normalizeTokenId(tokenId)) ?? 0;
     },
   };
 }

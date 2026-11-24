@@ -88,12 +88,15 @@ export interface MintRecord {
   /// Taken from the chain when the outcome is decided, never earlier.
   tokenId?: string;
   mintBlock?: bigint;
-  /// When the first answer that carried the manifest was given. The repeat
-  ///  window runs from here.
-  manifestAtMs?: number;
-  /// An acquisition URL that answer carried. A repeat receives the manifest
-  ///  again only while this is still the token's current URL.
+  /// When the outcome was decided as minted. The repeat window runs from
+  ///  here.
+  decidedAtMs?: number;
+  /// What the first answer that carried the manifest carried: one of its
+  ///  acquisition URLs, and how many times passes had been issued for the
+  ///  token by then. A repeat receives the manifest again only while both
+  ///  are unchanged.
   manifestUrl?: string;
+  manifestIssuance?: number;
 }
 
 export interface CommitInput {
