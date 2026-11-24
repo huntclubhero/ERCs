@@ -246,7 +246,11 @@ describe("the production mint chain: a later transaction at a nonce outbids what
     expect(atLeastTenPercentOver(cancel.maxFeePerGas, signedBefore.maxFeePerGas)).toBe(true);
     expect(atLeastTenPercentOver(cancel.maxPriorityFeePerGas, signedBefore.maxPriorityFeePerGas)).toBe(true);
     // A cancellation before the last stops at ten elevenths of the ceiling;
-    // only the last offers the ceiling itself.
+    // only the last offers the ceiling itself. A floor of 48 gwei under a
+    // ceiling of 50 cannot come from this server's own signing (it never
+    // signs more than ten elevenths of the ceiling before the last): it
+    // arises only where the ceiling was lowered between restarts, and what
+    // the record says was signed under the higher one is the floor.
     const capped = fees(await restarted.signCancel(0n, 1, { maxFeePerGas: parseGwei("48"), maxPriorityFeePerGas: parseGwei("3") }));
     expect(capped.maxFeePerGas).toBe((ceiling * 10n) / 11n);
     expect(fees(await restarted.signCancel(0n, MAX_CANCELLATIONS - 1, { maxFeePerGas: parseGwei("48"), maxPriorityFeePerGas: parseGwei("3") })).maxFeePerGas).toBe(ceiling);

@@ -1027,9 +1027,9 @@ async function sendOwn(
   }
   // A node took it. The first time, that goes on the record: the block gap
   // within which the last cancellation is included is counted from then,
-  // never from when it fell due (a minter that could not pay sends it late). A write that fails
-  // or finds the record moved is left: the next step writes it again, later,
-  // which only waits longer before saying `delayed`.
+  // never from when it fell due (a minter that could not pay sends it late).
+  // A write that fails or finds the record moved is left: the next step
+  // writes it again, later, which only waits longer before saying `delayed`.
   if (newest.takenAtMs === undefined) {
     try {
       await deps.mintStore.update(record.nonce, record.version, { sent: [...record.sent.slice(0, -1), { ...newest, takenAtMs: nowMs }] });

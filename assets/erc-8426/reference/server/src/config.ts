@@ -113,8 +113,9 @@ export interface ServerConfig {
   /// The fee ceiling, a number stated in gwei per gas: no transaction at a
   ///  mint's transaction nonce offers more, and the last cancellation offers
   ///  exactly this. The mint and every cancellation before the last offer at
-  ///  most ten elevenths of it, so the last outbids each of them by 10%. While the fee the chain asks is above it, the documented
-  ///  time does not hold and the pending answer says `delayed`.
+  ///  most ten elevenths of it, so the last outbids each of them by 10%.
+  ///  While the fee the chain asks is above it, the documented time does not
+  ///  hold and the pending answer says `delayed`.
   mintFeeCeilingGwei: number;
 
   /// The documented repeat window of a mint request, counted from when the

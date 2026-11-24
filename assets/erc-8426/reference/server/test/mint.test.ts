@@ -444,7 +444,7 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
     expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, tokenIds: [] });
   });
 
-  it("gives the delayed verdict of the line at the mint challenge endpoint while the node answers: the last cancellation is not included a period after it was signed", async () => {
+  it("gives the delayed verdict of the line at the mint challenge endpoint while the node answers: the last cancellation is not included one block gap after a node took it", async () => {
     const h = build();
     h.chain.holdMints = true;
     h.chain.holdCancels = true;
