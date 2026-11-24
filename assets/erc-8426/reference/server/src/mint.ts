@@ -510,6 +510,15 @@ function answeringOnce(record: MintRecord, deps: MintDeps, answer: () => Promise
 
 /// Steps 2 to 6 of the answer for a minted record, inside the repeat window.
 async function answerInWindow(record: MintRecord, deps: MintDeps): Promise<Outcome> {
+  // The record is read again inside the flight: a repeat that read it while an
+  // earlier answer was being given, and arrives after that answer settled,
+  // would otherwise work from a version the earlier answer moved on from, and
+  // be answered pending for a request already completed with the manifest.
+  try {
+    record = (await deps.mintStore.get(record.nonce)) ?? record;
+  } catch {
+    return pending();
+  }
   const { config, passStore } = deps;
   const tokenId = record.tokenId!;
   const account = record.account;

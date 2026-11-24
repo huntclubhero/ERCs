@@ -125,6 +125,21 @@ describe("the nonce store behind /challenge and /manifest/:tokenId/challenge", (
     expect(await store.challenge("kept", 9_000)).toBeUndefined();
   });
 
+  it("drops a mint challenge that expires before one kept for the repeat window, at its own time, while the kept one stays", async () => {
+    const store = createMintStore();
+    const account = newSigner().address;
+    await store.issue("kept", { account, expiresAtMs: 1_000 }, 0);
+    // Kept past what is issued next: the store is now out of expiry order.
+    await store.verified("kept", { messageDigest: "m", pickupHash: "p" }, 500, 9_000);
+    await store.issue("short", { account, expiresAtMs: 3_000 }, 1_000);
+    expect(await store.issued()).toBe(2);
+    // Past "short", before "kept": the sweep must look past the live one in front.
+    await store.issue("next", { account, expiresAtMs: 20_000 }, 4_000);
+    expect(await store.issued()).toBe(2);
+    expect(await store.challenge("short", 4_000)).toBeUndefined();
+    expect((await store.challenge("kept", 4_000))?.expiresAtMs).toBe(9_000);
+  });
+
   it("drops the expired nonces of the challenge endpoints, which anyone can ask for, on the server's own clock", async () => {
     const nonces = createNonceStore();
     const h = buildHarness({}, { nonces });

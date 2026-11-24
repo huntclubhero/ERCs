@@ -2207,3 +2207,54 @@ describe("a mint whose hash was lost is found only by its sender and its nonce",
     expect(answer.body.tokenId).toBe("1");
   });
 });
+
+describe("a repeat that read the record during an earlier answer", () => {
+  it("and arrives after that answer settled is answered as the first was, with the manifest, never pending: the record is read again inside the flight", async () => {
+    const config = defaultConfig({ manifestMode: "gated", mintDepthBlocks: 3 });
+    const clock = createClock();
+    const chain = new FakeMintChain(config.contract);
+    const store = flaky(createMintStore());
+    const passStore = createPassStore(config, clock.now);
+    // A contract account: 0x01 and 0x02 both verify. The check of 0x02 can be
+    // held (a slow ERC-1271 call).
+    let gate: Promise<void> | undefined;
+    let armed = false;
+    let reached!: () => void;
+    const atCheck = new Promise<void>((r) => (reached = r));
+    const verifier = {
+      verify: async ({ signature }: { signature: string }) => {
+        if (signature === "0x02" && armed) {
+          reached();
+          await gate;
+        }
+        return signature === "0x01" || signature === "0x02";
+      },
+    };
+    const app = createApp({ config, nonces: createNonceStore(), verifier: verifier as never, chain, passStore, mint: { chain, store }, now: clock.now });
+    const pickup = randomBytes(16).toString("base64url");
+    const res = await request(app).get(`/mint/challenge?address=${newSigner().address}&pickupHash=${pickupHashOf(pickup)}`);
+    const message = res.body.message as string;
+    const present = (signature: `0x${string}`) => withProof(request(app).post("/mint"), message, signature).set("Wallet-Pass-Pickup", pickup);
+    expect((await present("0x01")).status).toBe(202);
+    chain.mine(4);
+    // The outcome is decided by the line (the timer), before any repeat.
+    await advanceLine({ config, verifier: verifier as never, chain, passStore, mintChain: chain, mintStore: store, now: clock.now });
+    expect((await store.all())[0]!.state).toBe("minted");
+
+    // B: reads the record (minted, nothing issued yet), then waits on its check.
+    let open!: () => void;
+    gate = new Promise<void>((r) => (open = r));
+    armed = true;
+    const b = Promise.resolve(present("0x02"));
+    await atCheck;
+    // A: the first answer, given in full meanwhile.
+    const a = await present("0x01");
+    expect(a.status).toBe(200);
+    expect(Object.keys(a.body).sort()).toEqual(["manifest", "tokenId"]);
+    // B goes on, and enters answerMinted after A's answer settled.
+    open();
+    const second = await b;
+    // As the first request would be answered then: the manifest.
+    expect({ status: second.status, body: second.body }).toEqual({ status: 200, body: a.body });
+  });
+});
