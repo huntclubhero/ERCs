@@ -1,7 +1,7 @@
 import { getAddress, keccak256, toHex, type Address, type Hex } from "viem";
 
 import type { ChainReader } from "../src/chainReader.js";
-import { SendRefused, type MintChain, type MintReceipt, type SignedTransaction } from "../src/mintChain.js";
+import { SendRefused, type MintChain, type MintFound, type MintReceipt, type SignedTransaction } from "../src/mintChain.js";
 import type { CommitInput, MintRecord, MintStore } from "../src/mintStore.js";
 
 /// A chain small enough to read in one sitting, standing in for a node behind
@@ -49,7 +49,7 @@ interface State {
   counts: Map<Address, bigint>;
   owners: Map<string, Address>;
   receipts: Map<Hex, MintReceipt>;
-  mints: Array<{ to: Address; tokenId: string; blockNumber: bigint }>;
+  mints: Array<MintFound & { to: Address }>;
   nextId: bigint;
 }
 
@@ -149,11 +149,13 @@ export class FakeMintChain implements MintChain, ChainReader {
     return this.replay(this.nodeHead()).receipts.get(hash) ?? null;
   }
 
-  async mintsTo(account: Address, fromBlock: bigint, toBlock: bigint): Promise<Array<{ tokenId: string; blockNumber: bigint }>> {
+  async mintsTo(account: Address, fromBlock: bigint, toBlock: bigint): Promise<MintFound[]> {
     if (this.failLogs || toBlock > this.nodeHead()) {
       throw new Error("logs could not be read");
     }
-    return this.replay(toBlock).mints.filter((mint) => mint.to === account && mint.blockNumber >= fromBlock);
+    return this.replay(toBlock)
+      .mints.filter((mint) => mint.to === account && mint.blockNumber >= fromBlock)
+      .map(({ to: _to, ...found }) => found);
   }
 
   // What a test calls.
@@ -219,11 +221,13 @@ export class FakeMintChain implements MintChain, ChainReader {
   }
 
   /// The minter account sends `count` transactions that this server never
-  ///  recorded (an operator's own), and they are mined.
-  useMinterNonce(count: number): void {
+  ///  recorded (an operator's own), and they are mined. With `mintTo`, each
+  ///  is a mint to that account, sent by hand.
+  useMinterNonce(count: number, mintTo?: Address): void {
     let nonce = this.replay(this.realHead()).counts.get(this.minter) ?? 0n;
     for (let i = 0; i < count; i += 1) {
-      this.pool.push(this.decode(this.sign({ from: this.minter, nonce, kind: "other", gas: 21_000n }).raw));
+      const tx = mintTo === undefined ? { kind: "other" as const, gas: 21_000n } : { kind: "mint" as const, to: mintTo, gas: 200_000n };
+      this.pool.push(this.decode(this.sign({ from: this.minter, nonce, ...tx }).raw));
       nonce += 1n;
     }
     this.mine();
@@ -281,7 +285,7 @@ export class FakeMintChain implements MintChain, ChainReader {
             mintsInBlock += 1;
             state.nextId += 1n;
             state.owners.set(state.nextId.toString(), tx.to!);
-            state.mints.push({ to: tx.to!, tokenId: state.nextId.toString(), blockNumber: BigInt(n) });
+            state.mints.push({ to: tx.to!, tokenId: state.nextId.toString(), blockNumber: BigInt(n), transactionHash: tx.hash, from: tx.from, nonce: tx.nonce });
             receipt.logs = [{ address: this.contract, topics: [TRANSFER_TOPIC, word(0n), word(tx.to!), word(state.nextId)] }];
           }
         }

@@ -80,10 +80,22 @@ export interface MintChain {
   receipt(hash: Hex): Promise<MintReceipt | null>;
   /// Every mint the Contract made to `account` (an ERC-721 `Transfer` from
   ///  the zero address) in the blocks `fromBlock` to `toBlock`, both included,
-  ///  whoever sent it. Asked only where the mint's transaction nonce was
-  ///  consumed and no transaction on the record is found to have consumed it.
-  ///  Throws when the logs cannot be read.
-  mintsTo(account: Address, fromBlock: bigint, toBlock: bigint): Promise<Array<{ tokenId: string; blockNumber: bigint }>>;
+  ///  whoever sent it, each with the transaction that made it: its hash, its
+  ///  sender and its transaction nonce, so the caller can take only a mint
+  ///  sent by the minting account at the nonce it is looking for. Asked only
+  ///  where the mint's transaction nonce was consumed and no transaction on
+  ///  the record is found to have consumed it. Throws when the logs, or the
+  ///  transaction behind one of them, cannot be read.
+  mintsTo(account: Address, fromBlock: bigint, toBlock: bigint): Promise<MintFound[]>;
+}
+
+/// A mint found in the Contract's logs, with the transaction that made it.
+export interface MintFound {
+  tokenId: string;
+  blockNumber: bigint;
+  transactionHash: Hex;
+  from: Address;
+  nonce: bigint;
 }
 
 /// Thrown by `send` when the node definitely refused the transaction, for
@@ -269,7 +281,17 @@ export function publicClientMintChain(
         fromBlock,
         toBlock,
       });
-      return logs.map((log) => ({ tokenId: log.args.tokenId!.toString(), blockNumber: log.blockNumber }));
+      const senders = new Map<Hex, { from: Address; nonce: bigint }>();
+      for (const hash of new Set(logs.map((log) => log.transactionHash))) {
+        const tx = await client.getTransaction({ hash });
+        senders.set(hash, { from: tx.from, nonce: BigInt(tx.nonce) });
+      }
+      return logs.map((log) => ({
+        tokenId: log.args.tokenId!.toString(),
+        blockNumber: log.blockNumber,
+        transactionHash: log.transactionHash,
+        ...senders.get(log.transactionHash)!,
+      }));
     },
 
     async receipt(hash) {

@@ -141,6 +141,27 @@ describe("the production adapters: a node error is never read as an answer", () 
     expect(await publicClientChainReader(clientAnswering({ eth_call: revert })).ownerOf(CONTRACT, "1", 100n)).toBeNull();
   });
 
+  it("names the sender and the transaction nonce of every mint it finds in the Contract's logs, and throws where the transaction cannot be read", async () => {
+    const word = (value: string | bigint) => `0x${BigInt(value).toString(16).padStart(64, "0")}`;
+    const hash = `0x${"33".repeat(32)}`;
+    const log = {
+      address: CONTRACT,
+      topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", word(0n), word(holder.address), word(7n)],
+      data: "0x",
+      blockNumber: "0x5",
+      blockHash: `0x${"44".repeat(32)}`,
+      transactionHash: hash,
+      transactionIndex: "0x0",
+      logIndex: "0x0",
+      removed: false,
+    };
+    const tx = { hash, from: minter.address, nonce: "0x9", to: CONTRACT, blockNumber: "0x5", blockHash: log.blockHash, transactionIndex: "0x0", input: "0x", value: "0x0", gas: "0x5208", gasPrice: "0x1", type: "0x0", v: "0x1b", r: word(1n), s: word(1n) };
+    const found = publicClientMintChain(clientAnswering({ eth_getLogs: [log], eth_getTransactionByHash: tx }), minter, CONTRACT, 1);
+    expect(await found.mintsTo(holder.address, 1n, 5n)).toEqual([{ tokenId: "7", blockNumber: 5n, transactionHash: hash, from: minter.address, nonce: 9n }]);
+    const failing = publicClientMintChain(clientAnswering({ eth_getLogs: [log], eth_getTransactionByHash: rpcError(-32603, "Internal error") }), minter, CONTRACT, 1);
+    expect(await thrown(() => failing.mintsTo(holder.address, 1n, 5n))).toBeInstanceOf(Error);
+  });
+
   it("throws from the receipt read on a node error, and answers null only when the node says there is no receipt", async () => {
     const hash = `0x${"22".repeat(32)}` as const;
     const failing = publicClientMintChain(clientAnswering({ eth_getTransactionReceipt: rpcError(-32603, "Internal error") }), minter, CONTRACT, 1);

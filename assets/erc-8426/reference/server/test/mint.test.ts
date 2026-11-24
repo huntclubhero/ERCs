@@ -1437,3 +1437,84 @@ describe("what an independent review found", () => {
     expect(res.body.executed).toBe(true);
   });
 });
+
+describe("a mint whose hash was lost is found only by its sender and its nonce", () => {
+  it("does not take another minter's mint to the account as this request's mint", async () => {
+    const h = build();
+    h.chain.refuseSends = true;
+    const { again } = await begin(h);
+    h.chain.refuseSends = false;
+    // The operator uses the record's place by hand, and someone else's mint
+    // to the same account lands in the same blocks.
+    h.chain.mintFromElsewhere((await h.store.all())[0]!.account);
+    h.chain.useMinterNonce(1);
+    h.chain.mine(DEPTH);
+    expect(await h.chain.ownerOf(h.config.contract, "1")).toBe((await h.store.all())[0]!.account);
+    expect((await again()).body).toEqual({ error: "not_minted" });
+  });
+
+  it("does not take the minting account's mint to the account at another transaction nonce as this request's mint", async () => {
+    const h = build();
+    h.chain.refuseSends = true;
+    const { signer, again } = await begin(h);
+    h.chain.refuseSends = false;
+    // The record's place is used by a transaction that mints nothing; the
+    // next place, on no record, is a mint to the account sent by hand.
+    h.chain.useMinterNonce(1);
+    h.chain.useMinterNonce(1, signer.address);
+    h.chain.mine(DEPTH);
+    expect(await h.chain.ownerOf(h.config.contract, "1")).toBe(signer.address);
+    expect((await again()).body).toEqual({ error: "not_minted" });
+  });
+
+  it("does not take a mint on another request's record as this request's mint", async () => {
+    // Two requests for one account at one transaction nonce: a store that
+    // lost the first record's place, as a restart of this in-memory store
+    // would. Each takes only what is on its own record.
+    const h = build({ mintsPerAccount: 2 });
+    const signer = newSigner();
+    h.chain.refuseSends = true;
+    // Both challenges are fetched before either proof is presented.
+    const pickups = [newPickup(), newPickup()] as const;
+    const proofs = [await signMint(h, signer, pickups[0]), await signMint(h, signer, pickups[1])] as const;
+    const a = { again: () => present(h.app, proofs[0], pickups[0]) };
+    const b = { again: () => present(h.app, proofs[1], pickups[1]) };
+    expect((await a.again()).status).toBe(202);
+    expect((await b.again()).status).toBe(202);
+    const [recordA, recordB] = await h.store.all();
+    expect([recordA!.txNonce, recordB!.txNonce]).toEqual([0n, 1n]);
+    // B also signs with a little more gas, so its mint is its own transaction.
+    expect(await h.store.update(recordB!.nonce, recordB!.version, { txNonce: 0n, sent: [], gas: recordB!.gas! + 1n })).toBe(true);
+    h.chain.refuseSends = false;
+    // Both send at place 0; the chain takes B's mint, the one sent last.
+    await advanceLine(h.deps);
+    h.chain.hideReceipts = true;
+    h.chain.mine(1 + DEPTH);
+    await advanceLine(h.deps);
+    h.chain.hideReceipts = false;
+    expect((await b.again()).body.tokenId).toBe("1");
+    expect((await a.again()).body).toEqual({ error: "not_minted" });
+  });
+
+  it("searches from the stated depth below the block the record names, so a mint a reorganization moved into that block is found", async () => {
+    const h = build();
+    h.chain.mine(2);
+    const { again } = await begin(h);
+    const named = (await h.store.all())[0]!.sinceBlock!;
+    expect(named).toBe(2n);
+    h.chain.mine();
+    // The block the record names and the one after it are replaced by one
+    // block holding both: the mint now sits in the named block itself.
+    h.chain.reorganize(2, (txs) => txs);
+    expect(await h.chain.ownerOf(h.config.contract, "1", named)).toBe((await h.store.all())[0]!.account);
+    // The node serves no receipt for it: only the logs can say.
+    h.chain.hideReceipts = true;
+    h.chain.mine(DEPTH);
+    await again();
+    expect((await h.store.all())[0]?.state).toBe("minted");
+    h.chain.hideReceipts = false;
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenId).toBe("1");
+  });
+});

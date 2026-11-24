@@ -117,9 +117,10 @@ export interface ServerConfig {
   ///  store takes writes; and something carries the line forward (each request
   ///  does, and server.ts runs a timer). A mint whose transaction nonce was
   ///  consumed by a transaction this server did not record ends without an
-  ///  operator: once that is `mintDepthBlocks` deep, the Contract's logs over
-  ///  the blocks in which it was consumed decide (no mint to the account: not
-  ///  minted).
+  ///  operator: once that is `mintDepthBlocks` deep, the Contract's logs, from
+  ///  `mintDepthBlocks` below the block the record names, decide. Only a mint
+  ///  to the account sent by the minter at that nonce, and on no other
+  ///  request's record, is this request's; none: not minted.
   mintCancelAfterSeconds: number;
 
   /// The fee ceiling, a number stated in gwei per gas: no transaction at a

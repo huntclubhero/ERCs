@@ -552,7 +552,16 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
   if (!isAddressEqual(record.minter!, deps.mintChain.minter)) {
     throw new Error("the record's mint is sent from another account");
   }
-  const said = await node(() => chainSays(record, deps));
+  // The hashes on the account's other records: a mint one of them sent is
+  // that request's, never this one's. Read from the store before the node is
+  // asked, so a store that fails is never taken for a node that did not.
+  const others = new Set<Hex>();
+  for (const other of await deps.mintStore.byAccount(record.account)) {
+    if (other.nonce !== record.nonce) {
+      other.sent.forEach((sent) => others.add(sent.hash));
+    }
+  }
+  const said = await node(() => chainSays(record, deps, others));
   switch (said.outcome) {
     case "minted":
       await deps.mintStore.update(record.nonce, record.version, { state: "minted", tokenId: said.tokenId, mintBlock: said.block, decidedAtMs: nowMs });
@@ -580,7 +589,7 @@ type ChainSays =
 /// Ask the chain. The record says where to look; the chain decides. Every
 ///  conclusion here rests on reads that answered: a read that throws leaves
 ///  by the throw, and is never taken for "no receipt" or "no mint".
-async function chainSays(record: MintRecord, deps: MintDeps): Promise<ChainSays> {
+async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): Promise<ChainSays> {
   const { config, mintChain: chain } = deps;
   const txNonce = record.txNonce!;
   const head = await chain.head();
@@ -619,13 +628,23 @@ async function chainSays(record: MintRecord, deps: MintDeps): Promise<ChainSays>
   // one by hand), or by one of ours whose receipt the node does not serve.
   // Nothing more is sent at this place. `not_minted` waits until the
   // consuming transaction is the stated depth deep and the Contract's own
-  // logs, over the blocks in which the nonce was consumed, show no mint to
-  // the account. One mint there is the outcome. The count is read at head
-  // minus the depth, never at an old block.
+  // logs show no mint of this request's. The count is read at head minus the
+  // depth, never at an old block.
   if (deep <= record.sinceBlock! || (await chain.nonceAt(deep)) <= txNonce) {
     return { outcome: "not_deep_yet" };
   }
-  const mints = await chain.mintsTo(record.account, record.sinceBlock! + 1n, deep);
+  // The logs are searched from the stated depth below the block the record
+  // names (the newest block known when it was written: a reorganization can
+  // move what consumed the nonce into a block at or below it) to one at
+  // which the nonce is read as consumed. A mint to the account sent by the
+  // minting account at this nonce, and on no other request's record, is
+  // this request's mint whose hash was lost. A mint to the account by any
+  // other transaction is not this request's and changes nothing here.
+  const depth = BigInt(config.mintDepthBlocks);
+  const from = record.sinceBlock! > depth ? record.sinceBlock! - depth : 0n;
+  const mints = (await chain.mintsTo(record.account, from, deep)).filter(
+    (found) => isAddressEqual(found.from, record.minter!) && found.nonce === txNonce && !others.has(found.transactionHash),
+  );
   const [only] = mints;
   if (only === undefined) {
     return { outcome: "not_minted" };
