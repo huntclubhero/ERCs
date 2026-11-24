@@ -243,12 +243,17 @@ const MINT_ABI = [
 ///  it is on its way and still not included, the fee stays above the ceiling
 ///  or the chain is not including transactions, the two stated conditions it
 ///  can fail on.
+///
+///  Logs: the search of the Contract's mint logs asks for at most
+///  `logRangeBlocks` blocks at a time (1,000 by default, under the cap common
+///  providers put on one query).
 export function publicClientMintChain(
   client: PublicClient,
   account: LocalAccount,
   contract: Address,
   chainId: number,
   feeCeiling: bigint = parseGwei(String(defaultConfig().mintFeeCeilingGwei)),
+  logRangeBlocks = 1_000n,
 ): MintChain {
   // The highest fee and tip this process has signed at each transaction
   // nonce. The record carries the same (`floor`), which is what counts after
@@ -346,13 +351,23 @@ export function publicClientMintChain(
     },
 
     async mintsTo(account, fromBlock, toBlock) {
-      const logs = await client.getLogs({
-        address: contract,
-        event: TRANSFER_EVENT,
-        args: { from: zeroAddress, to: account },
-        fromBlock,
-        toBlock,
-      });
+      // In pieces of at most `logRangeBlocks` blocks: providers cap the range
+      // of one log query, and the range here grows for as long as the record
+      // is pending, so one query over all of it would at some point never be
+      // answered, and the mint would stay pending for ever.
+      const logs = [];
+      for (let from = fromBlock; from <= toBlock; from += logRangeBlocks) {
+        const to = from + logRangeBlocks - 1n < toBlock ? from + logRangeBlocks - 1n : toBlock;
+        logs.push(
+          ...(await client.getLogs({
+            address: contract,
+            event: TRANSFER_EVENT,
+            args: { from: zeroAddress, to: account },
+            fromBlock: from,
+            toBlock: to,
+          })),
+        );
+      }
       const senders = new Map<Hex, { from: Address; nonce: bigint }>();
       for (const hash of new Set(logs.map((log) => log.transactionHash))) {
         const tx = await client.getTransaction({ hash });

@@ -195,6 +195,47 @@ describe("the production mint chain: a later transaction at a nonce outbids what
   });
 });
 
+describe("the production mint chain: the search of the mint logs under a provider's block range cap", () => {
+  it("searches a long range in pieces no wider than the cap, so a long pending record is never 'no answer' for ever", async () => {
+    const asked: Array<[bigint, bigint]> = [];
+    const client = createPublicClient({
+      transport: custom(
+        {
+          async request({ method, params }: { method: string; params?: unknown }) {
+            if (method === "eth_getLogs") {
+              const [filter] = params as [{ fromBlock: `0x${string}`; toBlock: `0x${string}` }];
+              const from = BigInt(filter.fromBlock);
+              const to = BigInt(filter.toBlock);
+              // A provider that serves at most 1,000 blocks per call.
+              if (to - from + 1n > 1_000n) {
+                throw rpcError(-32005, "query exceeds max block range 1000");
+              }
+              asked.push([from, to]);
+              return [];
+            }
+            if (method === "eth_chainId") {
+              return "0x1";
+            }
+            throw rpcError(-32601, `unexpected ${method}`);
+          },
+        },
+        { retryCount: 0 },
+      ),
+    });
+    const chain = publicClientMintChain(client, minter, CONTRACT, 1);
+    expect(await chain.mintsTo(holder.address, 10n, 4_321n)).toEqual([]);
+    // Contiguous, covering every block once, none wider than the cap.
+    expect(asked[0]![0]).toBe(10n);
+    expect(asked[asked.length - 1]![1]).toBe(4_321n);
+    for (let i = 0; i < asked.length; i += 1) {
+      expect(asked[i]![1] - asked[i]![0] + 1n <= 1_000n).toBe(true);
+      if (i > 0) {
+        expect(asked[i]![0]).toBe(asked[i - 1]![1] + 1n);
+      }
+    }
+  });
+});
+
 describe("the production adapters: a node error is never read as an answer", () => {
   const failures = [rpcError(-32603, "Internal error"), rpcError(-32603, "upstream request timeout"), rpcError(-32000, "header not found"), rpcError(-32005, "rate limit exceeded")];
   const revert = Object.assign(rpcError(3, "execution reverted"), { data: "0x" });
