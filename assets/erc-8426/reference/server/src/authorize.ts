@@ -2,7 +2,7 @@ import { isAddressEqual, type Address, type Hex } from "viem";
 
 import type { ServerConfig } from "./config.js";
 import type { NonceStore } from "./nonceStore.js";
-import type { SignatureVerifier } from "./verifiers.js";
+import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import { readOwner, type ChainReader } from "./chainReader.js";
 import { assetId, actionUrn, normalizeTokenId, type AssetNamespace } from "./caip.js";
 import { parseSiweMessage } from "./siwe.js";
@@ -19,7 +19,7 @@ export type AuthError =
   | "binding_mismatch" // resources do not bind this exact token and action
   | "signature_invalid" // signature not valid for the claimed account
   | "not_owner" // claimed account is not the current owner (fresh read)
-  | "read_failed"; // the fresh ownership read could not be taken
+  | "read_failed"; // a read the answer needs (the ownership read, or an ERC-1271 or ERC-6492 signature check) could not be taken
 
 /// What the caller intends to execute, declared independently of the message.
 ///  The whole point of the binding check is that this target must match what
@@ -160,10 +160,13 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
   }
 
   // 6. The signature is valid for the claimed account, through a verifier that
-  //    supports both EOA and ERC-1271 contract-account signatures. A verifier
-  //    that throws (a signature of the wrong length, an unrecoverable point, or
-  //    a failed contract-account call) has not validated the signature, so the
-  //    throw is refused as a bad signature rather than surfacing as a crash.
+  //    supports both EOA and ERC-1271 contract-account signatures. "An
+  //    ERC-1271 or ERC-6492 validation is a chain read": a check that could
+  //    not be taken (`VerifierUnavailable`) is no verdict, and is refused as
+  //    `read_failed`, as the ownership read below is. Any other throw (a
+  //    signature of the wrong length, an unrecoverable point) is a signature
+  //    the verifier could not decode, refused as a bad signature rather than
+  //    surfacing as a crash.
   let signatureValid: boolean;
   try {
     signatureValid = await deps.verifier.verify({
@@ -171,7 +174,10 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
       message: input.message,
       signature: input.signature,
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof VerifierUnavailable) {
+      return { ok: false, error: "read_failed" };
+    }
     signatureValid = false;
   }
   if (!signatureValid) {

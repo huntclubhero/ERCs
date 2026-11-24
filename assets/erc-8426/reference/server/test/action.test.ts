@@ -9,7 +9,8 @@ import { createApp } from "../src/app.js";
 import { defaultConfig } from "../src/config.js";
 import { createNonceStore } from "../src/nonceStore.js";
 import { createPassStore } from "../src/passStore.js";
-import { eoaSignatureVerifier, type SignatureVerifier } from "../src/verifiers.js";
+import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
+import { createAccountPassStore } from "../src/erc1155.js";
 import { buildHarness, createClock, encodeProof, FakeChainReader, newSigner, type Harness } from "./helpers.js";
 
 const TOKEN_ID = "412";
@@ -408,5 +409,69 @@ describe("contract-account signatures (ERC-1271)", () => {
       .set("Wallet-Pass-Signature", wrap1271(await keyholder.signMessage({ message: acquireMessage })));
     expect(manifest.status).toBe(200);
     expect(manifest.body.formats.apple).toContain("/passes/apple/");
+  });
+});
+
+describe("a signature check that could not be taken", () => {
+  /// A verifier standing in for an ERC-1271 or ERC-6492 check whose chain
+  ///  read got no answer (`VerifierUnavailable`), or one that throws anything
+  ///  else (a signature it cannot decode).
+  function buildWith(throws: () => Error) {
+    const config = defaultConfig({ manifestMode: "gated" });
+    const clock = createClock();
+    const chain = new FakeChainReader();
+    const holder = newSigner();
+    chain.setOwner(config.contract, TOKEN_ID, holder.address);
+    const edition = getAddress("0x00000000000000000000000000000000000e1155");
+    const app = createApp({
+      config,
+      nonces: createNonceStore(),
+      verifier: {
+        async verify() {
+          throw throws();
+        },
+      },
+      chain,
+      passStore: createPassStore(config, clock.now),
+      erc1155: {
+        contract: edition,
+        minimumHolding: 1n,
+        reader: { head: async () => 1n, balanceOf: async () => 1n },
+        passes: createAccountPassStore(config, clock.now),
+      },
+      now: clock.now,
+    });
+    return { app, config, holder };
+  }
+
+  /// One presentation on each route that takes a signed proof: /action, the
+  ///  gated manifest, the rotate route and the ERC-1155 manifest.
+  async function everyRoute(h: ReturnType<typeof buildWith>) {
+    const { app, config, holder } = h;
+    const message = await issueChallenge(app, holder, config.contract);
+    const action = await submitAction(app, message, await holder.signMessage({ message }), config.contract);
+    const gated = async (path: string, challengePath: string, method: "get" | "post" = "get") => {
+      const c = await request(app).get(challengePath);
+      expect(c.status).toBe(200);
+      const m = c.body.message as string;
+      return request(app)[method](path).set("Wallet-Pass-Proof", encodeProof(m)).set("Wallet-Pass-Signature", await holder.signMessage({ message: m }));
+    };
+    const manifest = await gated(`/manifest/${TOKEN_ID}`, `/manifest/${TOKEN_ID}/challenge?address=${holder.address}`);
+    const rotate = await gated(`/manifest/${TOKEN_ID}/rotate`, `/manifest/${TOKEN_ID}/challenge?address=${holder.address}&action=rotate`, "post");
+    const edition = await gated(`/erc1155/manifest/${TOKEN_ID}`, `/erc1155/manifest/${TOKEN_ID}/challenge?address=${holder.address}`);
+    return [action, manifest, rotate, edition];
+  }
+
+  it("is read_failed (503, Retry-After) on /action, the gated manifest, the rotate route and the ERC-1155 manifest, never signature_invalid", async () => {
+    for (const res of await everyRoute(buildWith(() => new VerifierUnavailable("the account's validation could not be read")))) {
+      expect([res.status, res.body.error]).toEqual([503, "read_failed"]);
+      expect(res.headers["retry-after"]).toBeDefined();
+    }
+  });
+
+  it("is signature_invalid when the verifier throws for any other reason", async () => {
+    for (const res of await everyRoute(buildWith(() => new Error("signature of the wrong length")))) {
+      expect([res.status, res.body.error]).toEqual([401, "signature_invalid"]);
+    }
   });
 });
