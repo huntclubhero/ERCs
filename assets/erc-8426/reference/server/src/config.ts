@@ -218,6 +218,23 @@ export const MAX_CANCELLATIONS = 6;
 ///  names, decide. Only a mint to the account sent by the minter at that
 ///  nonce, and on no other request's record, is this request's; none: not
 ///  minted.
+/// How often server.ts carries the minter's line forward when no request
+///  does, in seconds.
+export const MINT_LINE_TIMER_SECONDS = 15;
+
+/// The assumption the documented time rests on: the line's timer plus one
+///  block is less than `mintFirstCancellationSeconds`, so that a cancellation
+///  that falls due goes out, and is included, before the next one falls due.
+///  Throws, saying so, where the configuration breaks it: a server that
+///  serves the mint endpoint refuses to start then.
+export function assertMintTiming(config: ServerConfig): void {
+  if (MINT_LINE_TIMER_SECONDS + config.mintBlockSeconds >= config.mintFirstCancellationSeconds) {
+    throw new Error(
+      `the documented time needs the line's timer (${MINT_LINE_TIMER_SECONDS} s) plus one block (mintBlockSeconds, ${config.mintBlockSeconds} s) to be less than mintFirstCancellationSeconds (${config.mintFirstCancellationSeconds} s)`,
+    );
+  }
+}
+
 export function mintPendingBoundSeconds(config: ServerConfig): number {
   return (MAX_CANCELLATIONS + 1) * config.mintFirstCancellationSeconds + config.mintDepthBlocks * config.mintBlockSeconds;
 }

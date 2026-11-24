@@ -1,7 +1,7 @@
 import { createPublicClient, http, getAddress, isAddressEqual, parseGwei, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
-import { defaultConfig, mintPendingBoundSeconds, type ManifestMode } from "./config.js";
+import { defaultConfig, MINT_LINE_TIMER_SECONDS, mintPendingBoundSeconds, type ManifestMode } from "./config.js";
 import { createNonceStore } from "./nonceStore.js";
 import { publicClientSignatureVerifier, type SignatureVerifier } from "./verifiers.js";
 import { publicClientBalanceReader, publicClientChainReader, type ChainReader } from "./chainReader.js";
@@ -83,7 +83,7 @@ function main(): void {
   // which the documented time assumes (config.ts).
   if (mint) {
     const mintDeps = { config, verifier, chain, passStore, mintChain: mint.chain, mintStore: mint.store, eligible: mint.eligible };
-    setInterval(() => void advanceLine(mintDeps).catch(() => undefined), 15_000);
+    setInterval(() => void advanceLine(mintDeps).catch(() => undefined), MINT_LINE_TIMER_SECONDS * 1000);
   }
   // The holdings check: a fresh read over the accounts passes were issued to.
   if (erc1155) {

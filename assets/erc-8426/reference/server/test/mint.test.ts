@@ -5,7 +5,7 @@ import type { Express } from "express";
 import type { Address } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 
-import { defaultConfig, MAX_CANCELLATIONS, mintPendingBoundSeconds, type ServerConfig } from "../src/config.js";
+import { assertMintTiming, defaultConfig, MAX_CANCELLATIONS, MINT_LINE_TIMER_SECONDS, mintPendingBoundSeconds, type ServerConfig } from "../src/config.js";
 import { createNonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
@@ -1705,6 +1705,30 @@ describe("what an independent review found", () => {
     const start = () =>
       createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain, passStore: createPassStore(config), mint: { chain, store: createMintStore() } });
     expect(start).toThrow(/gated/);
+  });
+
+  it("refuses to serve the mint endpoint where the line's timer plus one block is not less than the time of the first cancellation, which the documented time rests on", () => {
+    const start = (overrides: Partial<ServerConfig>) => {
+      const config = defaultConfig({ manifestMode: "gated", ...overrides });
+      const chain = new FakeMintChain(config.contract);
+      return () => createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain, passStore: createPassStore(config), mint: { chain, store: createMintStore() } });
+    };
+    // 15 s timer + 12 s block = 27 s.
+    expect(MINT_LINE_TIMER_SECONDS).toBe(15);
+    expect(start({ mintFirstCancellationSeconds: 27 })).toThrow(/mintFirstCancellationSeconds/);
+    expect(start({ mintFirstCancellationSeconds: 60, mintBlockSeconds: 45 })).toThrow(/mintFirstCancellationSeconds/);
+    expect(() => assertMintTiming(defaultConfig({ mintFirstCancellationSeconds: 20 }))).toThrow(/mintFirstCancellationSeconds/);
+    expect(start({ mintFirstCancellationSeconds: 28 })).not.toThrow();
+    expect(() => assertMintTiming(defaultConfig())).not.toThrow();
+  });
+
+  it("tells the mint chain once the outcome at a nonce is decided, so nothing kept for that nonce outlives it", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    expect((await again()).status).toBe(200);
+    const [record] = await h.store.all();
+    expect(h.chain.settledNonces).toEqual([record!.txNonce]);
   });
 
   it("leaves an action named mint to the issuer when no mint endpoint is served", async () => {
