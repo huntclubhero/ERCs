@@ -1,0 +1,227 @@
+import { getAddress, type Address, type Hex } from "viem";
+
+/// The Pass Issuer's own record of its mints (First issuance at mint).
+///
+///  A mint challenge names no token id, so what fixes which token a proof
+///  resolves is this record: "that record has to be right: written before
+///  anything is sent, naming the sending account, the transaction nonce and
+///  every hash sent at it, and read against the chain, never trusted over it"
+///  (Security Considerations). The record says where to look; mint.ts asks
+///  the chain what happened there.
+///
+///  Three properties live here, each one conditional write:
+///
+///   - `commit` is the one atomic step. It spends the challenge nonce, applies
+///     the eligibility limit, takes the next place in the minter's line, and
+///     writes the record, together or not at all. Because spending the nonce
+///     and writing the record are one write, there is no moment at which the
+///     nonce is spent and the mint unrecorded: a server that dies before the
+///     write leaves the holder's proof as good as new. Because the write is
+///     conditional on the nonce having no record, two workers that both
+///     verified one proof commit one mint, whatever locks did or did not hold.
+///   - `update` changes a record only if nobody changed it since it was read
+///     (the version). It answers false without writing otherwise, and the
+///     caller then reports where the mint stands; it never tries again in a
+///     loop.
+///   - There is no counter of the minter's transaction nonce. The next place
+///     in the line is the larger of what the chain says is consumed and one
+///     past the highest place a record holds, computed inside `commit`.
+///
+///  This is a reference simplification: one process, two maps. A production
+///  Pass Issuer keeps the same shape in a shared store whose conditional
+///  writes make each of the three hold across instances.
+
+/// What the mint challenge endpoint stores with a nonce it issues.
+export interface IssuedMintChallenge {
+  /// The claimed account. The mint goes to this account and no other.
+  account: Address;
+  /// The hash of the Client's pickup value, where it sent one.
+  pickupHash?: string;
+  /// When the nonce stops being known (as in nonceStore.ts, a little after
+  ///  the challenge itself expires).
+  expiresAtMs: number;
+}
+
+/// Where a verified mint proof stands.
+///   - "open": pending. The record is written and the outcome is not decided.
+///   - "minted": the mint is `mintDepthBlocks` deep; `tokenId` is on record.
+///   - "not_minted": decided, and no token was minted for this proof.
+///   - "already_minted", "not_eligible": the eligibility rule did not admit
+///     the proof when the record was to be written. Nothing was sent.
+export type MintState = "open" | "minted" | "not_minted" | "already_minted" | "not_eligible";
+
+/// One thing sent, or about to be sent, at the record's transaction nonce.
+export interface SentTransaction {
+  kind: "mint" | "cancel";
+  hash: Hex;
+  raw: Hex;
+}
+
+export interface MintRecord {
+  /// The challenge nonce of the proof: the record's key.
+  nonce: string;
+  /// Counts the writes to this record; `update` is conditional on it.
+  version: number;
+  state: MintState;
+  account: Address;
+  /// Digest of the message and signature first verified for this nonce.
+  proofDigest: string;
+  /// Hash of the proof's pickup value: the one sent with the challenge
+  ///  request, or else the one the first presentation carried.
+  pickupHash: string;
+  createdAtMs: number;
+  /// The account the mint is sent from and the transaction nonce it is sent
+  ///  at. Absent only where nothing is ever sent.
+  minter?: Address;
+  txNonce?: bigint;
+  /// The gas limit the mint is signed with.
+  gas?: bigint;
+  /// Everything sent at `txNonce`, each recorded before it is sent.
+  sent: SentTransaction[];
+  /// Taken from the chain when the outcome is decided, never earlier.
+  tokenId?: string;
+  mintBlock?: bigint;
+  /// When the first answer that carried the manifest was given. The repeat
+  ///  window runs from here.
+  manifestAtMs?: number;
+}
+
+export interface CommitInput {
+  nonce: string;
+  account: Address;
+  proofDigest: string;
+  pickupHash: string;
+  nowMs: number;
+  /// The eligibility limit, applied inside the step.
+  mintsPerAccount: number;
+  /// A refusal decided before the step: the rule does not admit the account,
+  ///  or the Contract would refuse the mint. The nonce is spent all the same.
+  refused?: "not_eligible" | "not_minted";
+  minter: Address;
+  gas: bigint;
+  /// The minter's transaction count as the chain reports it now.
+  chainNonce: bigint;
+}
+
+export interface MintStore {
+  issue(nonce: string, challenge: IssuedMintChallenge): Promise<void>;
+  /// The challenge issued under this nonce, while the nonce has neither
+  ///  expired nor been spent by `commit`. Looking does not spend it.
+  challenge(nonce: string, nowMs: number): Promise<IssuedMintChallenge | undefined>;
+  /// The atomic step. Returns the record that stands for the nonce after it:
+  ///  the one just written, or the one another presentation wrote first.
+  commit(input: CommitInput): Promise<MintRecord>;
+  /// Conditional write. False, and nothing written, when the record is no
+  ///  longer at `version`.
+  update(nonce: string, version: number, patch: Partial<MintRecord>): Promise<boolean>;
+  get(nonce: string): Promise<MintRecord | undefined>;
+  /// Every record for the account, refusals included.
+  byAccount(account: Address): Promise<MintRecord[]>;
+  /// The minter's line: every pending record, lowest transaction nonce first.
+  open(): Promise<MintRecord[]>;
+}
+
+/// Whether a record counts as a mint under the eligibility limit. "A pending
+///  mint counts as a mint", and a minted token counts whether or not the
+///  account still holds it. A mint decided as not minted, and a refusal,
+///  count for nothing.
+export function countsAsMint(record: MintRecord): boolean {
+  return record.state === "open" || record.state === "minted";
+}
+
+export function createMintStore(): MintStore {
+  const challenges = new Map<string, IssuedMintChallenge>();
+  const records = new Map<string, MintRecord>();
+
+  // Callers get copies, so a record changes only through `update`.
+  const copy = (record: MintRecord): MintRecord => ({ ...record, sent: [...record.sent] });
+  const all = () => [...records.values()];
+
+  return {
+    async issue(nonce, challenge) {
+      challenges.set(nonce, { ...challenge, account: getAddress(challenge.account) });
+    },
+
+    async challenge(nonce, nowMs) {
+      const issued = challenges.get(nonce);
+      if (issued && nowMs >= issued.expiresAtMs) {
+        challenges.delete(nonce);
+        return undefined;
+      }
+      return issued;
+    },
+
+    async commit(input) {
+      // Conditional on the nonce having no record: a second commit for the
+      // same nonce changes nothing and is told what the first one wrote.
+      const existing = records.get(input.nonce);
+      if (existing) {
+        return copy(existing);
+      }
+      const account = getAddress(input.account);
+      const mints = all().filter((r) => r.account === account && countsAsMint(r)).length;
+      const record: MintRecord = {
+        nonce: input.nonce,
+        version: 1,
+        state: "open",
+        account,
+        proofDigest: input.proofDigest,
+        pickupHash: input.pickupHash,
+        createdAtMs: input.nowMs,
+        sent: [],
+      };
+      if (input.refused === "not_eligible") {
+        record.state = "not_eligible";
+      } else if (mints >= input.mintsPerAccount) {
+        record.state = "already_minted";
+      } else if (input.refused === "not_minted") {
+        record.state = "not_minted";
+      } else {
+        // The next place in the line. The chain's count is the floor, so a
+        // nonce consumed by anything this store never saw is never reused;
+        // places held by records come on top, so two mints in flight never
+        // share one.
+        let txNonce = input.chainNonce;
+        for (const r of all()) {
+          if (r.txNonce !== undefined && r.txNonce >= txNonce) {
+            txNonce = r.txNonce + 1n;
+          }
+        }
+        record.minter = getAddress(input.minter);
+        record.txNonce = txNonce;
+        record.gas = input.gas;
+      }
+      records.set(input.nonce, record);
+      challenges.delete(input.nonce);
+      return copy(record);
+    },
+
+    async update(nonce, version, patch) {
+      const record = records.get(nonce);
+      if (!record || record.version !== version) {
+        return false;
+      }
+      records.set(nonce, { ...record, ...patch, nonce, version: version + 1 });
+      return true;
+    },
+
+    async get(nonce) {
+      const record = records.get(nonce);
+      return record ? copy(record) : undefined;
+    },
+
+    async byAccount(account) {
+      const wanted = getAddress(account);
+      return all()
+        .filter((r) => r.account === wanted)
+        .map(copy);
+    },
+
+    async open() {
+      return all()
+        .filter((r) => r.state === "open")
+        .sort((a, b) => (a.txNonce! < b.txNonce! ? -1 : 1))
+        .map(copy);
+    },
+  };
+}

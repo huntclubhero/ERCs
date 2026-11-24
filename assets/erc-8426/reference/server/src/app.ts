@@ -12,6 +12,9 @@ import { authorize, statusFor, type AuthorizeTarget } from "./authorize.js";
 import { authorizeCapabilityAction, capabilityStatusFor, resolveActionLink } from "./capability.js";
 import { executeAction } from "./actions.js";
 import { createRepeatStore, requestKey, type Outcome, type RepeatStore } from "./repeatStore.js";
+import type { MintChain } from "./mintChain.js";
+import type { MintStore } from "./mintStore.js";
+import { mintChallenge, mintRequest, type MintDeps } from "./mint.js";
 
 export interface AppDeps {
   config: ServerConfig;
@@ -22,6 +25,10 @@ export interface AppDeps {
   /// Recent outcomes, so an identical repeat is answered with the first
   ///  outcome (see repeatStore.ts). Built from the config window when omitted.
   repeats?: RepeatStore;
+  /// First issuance at mint. The subsection is OPTIONAL in the standard, so
+  ///  the mint endpoint is served only when a mint chain and a mint store are
+  ///  supplied (see mint.ts).
+  mint?: { chain: MintChain; store: MintStore; eligible?: MintDeps["eligible"] };
   /// Injectable clock (epoch milliseconds), shared with `authorize` so the
   ///  whole request sees one consistent notion of "now".
   now?: () => number;
@@ -168,13 +175,15 @@ export function createApp(deps: AppDeps): Express {
       // it chose, while the ownership read only ever answers for the token
       // this server serves. The acquire action is reserved for gated manifest
       // resolution ("an acquire proof MUST NOT authorize any other action"),
-      // and the rotate action for the rotation route, so both are refused
-      // here before they could reach executeAction.
+      // the rotate action for the rotation route, and the mint action for the
+      // mint endpoint, so all three are refused here before they could reach
+      // executeAction.
       if (
         target.chainId !== config.chainId ||
         getAddress(target.contract) !== getAddress(config.contract) ||
         target.action === config.acquireAction ||
-        target.action === config.rotateAction
+        target.action === config.rotateAction ||
+        target.action === config.mintAction
       ) {
         res.status(400).json({ error: "invalid_request" });
         return;
@@ -451,6 +460,78 @@ export function createApp(deps: AppDeps): Express {
       }
     }),
   );
+
+  if (deps.mint) {
+    const mintDeps: MintDeps = {
+      config,
+      verifier: deps.verifier,
+      chain: deps.chain,
+      passStore,
+      mintChain: deps.mint.chain,
+      mintStore: deps.mint.store,
+      eligible: deps.mint.eligible,
+      now,
+    };
+    const mintChallengeUrl = `${config.baseUrl}/mint/challenge`;
+    // Every answer of the two mint routes: never cached, a pending answer
+    // (202) and a failed read (503) say when to come back, and a 401 points
+    // at the mint challenge endpoint.
+    const answer = (res: Response, outcome: Outcome): void => {
+      res.setHeader("Cache-Control", "no-store");
+      if (outcome.status === 202) {
+        res.set("Retry-After", "5");
+      }
+      refuse(res, outcome.status, outcome.status === 401 ? { ...outcome.body, challenge: mintChallengeUrl } : outcome.body);
+    };
+
+    // GET /mint/challenge?address=<account>&pickupHash=<hash>: the mint
+    // challenge endpoint. It issues a mint challenge for the claimed account,
+    // or says what this server has already minted for it (First issuance at
+    // mint, "An account the Pass Issuer has minted for").
+    app.get(
+      "/mint/challenge",
+      wrap(async (req, res) => {
+        let account: Address;
+        const pickupHash = req.query.pickupHash === undefined ? undefined : String(req.query.pickupHash);
+        try {
+          account = getAddress(String(req.query.address ?? ""));
+          if (pickupHash !== undefined && !/^[0-9a-f]{64}$/.test(pickupHash)) {
+            throw new Error("bad pickup hash");
+          }
+        } catch {
+          res.status(400).json({ error: "invalid_request" });
+          return;
+        }
+        answer(res, await mintChallenge({ account, pickupHash }, mintDeps));
+      }),
+    );
+
+    // POST /mint: the mint endpoint. A mint proof in the two proof headers and
+    // a pickup value in `Wallet-Pass-Pickup`: one signature that mints a token
+    // and resolves its manifest. No token id is read from the request; there
+    // is none to read.
+    app.post(
+      "/mint",
+      wrap(async (req, res) => {
+        const proof = readProofHeaders(req);
+        if (proof.kind === "missing") {
+          answer(res, { status: 401, body: { error: "proof_required" } });
+          return;
+        }
+        if (proof.kind === "mixed" || !isHex(proof.signature)) {
+          answer(res, { status: 400, body: { error: "invalid_request" } });
+          return;
+        }
+        if (!isBase64Url(proof.encoded)) {
+          answer(res, { status: 400, body: { error: "invalid_message" } });
+          return;
+        }
+        const message = Buffer.from(proof.encoded, "base64url").toString("utf8");
+        const pickup = req.get("wallet-pass-pickup") ?? "";
+        answer(res, await mintRequest({ message, signature: proof.signature, pickup }, mintDeps));
+      }),
+    );
+  }
 
   return app;
 }

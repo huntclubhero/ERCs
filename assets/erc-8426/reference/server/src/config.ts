@@ -70,6 +70,42 @@ export interface ServerConfig {
   ///  and rotate actions are never in this list: they always take a signed
   ///  proof.
   capabilityActions: string[];
+
+  /// The action name of a mint challenge, surfaced as
+  ///  `urn:wallet-pass:action:mint` (First issuance at mint). A mint proof
+  ///  and an acquire proof never stand in for each other.
+  mintAction: string;
+
+  /// The SIWE `URI` of a mint challenge: the mint endpoint.
+  mintUri: string;
+
+  /// The eligibility rule's limit: how many tokens this server mints for one
+  ///  account. Counted from the server's own record of its mints, a pending
+  ///  mint included, and never from what the account holds.
+  mintsPerAccount: number;
+
+  /// The stated depth. A mint's outcome is decided once whatever consumed its
+  ///  transaction nonce is this many blocks deep; until then the answer is
+  ///  pending, and no token id or manifest is released.
+  mintDepthBlocks: number;
+
+  /// The documented time after which pending is ended: a mint that has not
+  ///  been mined this long after its record was written has its transaction
+  ///  nonce used up by a cancellation, sent again at a higher fee each time
+  ///  this many seconds pass. Pending then ends once the cancellation (or the
+  ///  mint, whichever the chain takes) is `mintDepthBlocks` deep.
+  ///
+  ///  The time holds on two conditions. Something advances the line: a
+  ///  request, or the timer in server.ts. And the chain includes a
+  ///  cancellation at one of the fees offered (six, each above the last).
+  ///  Where they do not hold, the mint stays pending, and counted, until an
+  ///  operator uses the transaction nonce up by hand.
+  mintCancelAfterSeconds: number;
+
+  /// The documented repeat window of a mint request, counted from the first
+  ///  answer that carried the manifest. Longer than `repeatWindowSeconds`:
+  ///  the pass is built and added to a device wallet inside it.
+  mintRepeatWindowSeconds: number;
 }
 
 /// A ready-to-use configuration. The chain id and contract mirror the values in
@@ -89,6 +125,12 @@ export function defaultConfig(overrides: Partial<ServerConfig> = {}): ServerConf
     acquireAction: "acquire",
     rotateAction: "rotate",
     capabilityActions: ["feed", "water"],
+    mintAction: "mint",
+    mintUri: "https://issuer.example/wallet-pass/mint",
+    mintsPerAccount: 1,
+    mintDepthBlocks: 12,
+    mintCancelAfterSeconds: 120,
+    mintRepeatWindowSeconds: 600,
   };
   // Apply only the overrides that are actually set, so an unset environment
   // variable never clobbers a default with undefined.

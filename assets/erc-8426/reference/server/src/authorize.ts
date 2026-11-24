@@ -4,7 +4,7 @@ import type { ServerConfig } from "./config.js";
 import type { NonceStore } from "./nonceStore.js";
 import type { SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
-import { assetId, actionUrn, normalizeTokenId } from "./caip.js";
+import { assetId, actionUrn, normalizeTokenId, type AssetNamespace } from "./caip.js";
 import { parseSiweMessage } from "./siwe.js";
 
 /// One rejection reason per hole the standard's authorization model closes.
@@ -30,12 +30,20 @@ export interface AuthorizeTarget {
   contract: Address;
   tokenId: string;
   action: string;
+  /// The CAIP-19 namespace the token is named under; ERC-721 when omitted.
+  namespace?: AssetNamespace;
 }
 
 export interface AuthorizeInput {
   message: string;
   signature: Hex;
   target: AuthorizeTarget;
+  /// The documented entitlement, where it is not bare `ownerOf` equality
+  ///  (Extended entitlement; the ERC-1155 binding, whose entitlement is a
+  ///  balance). It takes the place of the `ownerOf` read in step 7 and is held
+  ///  to the same rule: read at the time of the request, and thrown from only
+  ///  when no answer could be obtained.
+  entitled?: (account: Address) => Promise<boolean>;
 }
 
 export interface AuthorizeDeps {
@@ -105,6 +113,15 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
     return { ok: false, error: "domain_mismatch" };
   }
 
+  //    A proof for the mint action is never matched to a token, whatever
+  //    token the request names: "every endpoint that serves a token, the
+  //    manifest endpoint and every action endpoint, MUST refuse it, as
+  //    `binding_mismatch`" (First issuance at mint). It is refused here, before
+  //    the nonce store, so the refusal is the listed one.
+  if (resources[1] === actionUrn(config.mintAction)) {
+    return { ok: false, error: "binding_mismatch" };
+  }
+
   // 3. The nonce exists, is unexpired, and is consumed atomically. A replay
   //    finds the nonce already spent.
   if (!deps.nonces.consume(parsed.nonce, nowMs)) {
@@ -124,7 +141,7 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
   //    they are read by position, not searched for: a message that also lists
   //    the expected action somewhere else is a proof for whatever sits in the
   //    action's place. The SIWE Chain ID must agree as well.
-  const expectedAsset = assetId(target.chainId, target.contract, target.tokenId);
+  const expectedAsset = assetId(target.chainId, target.contract, target.tokenId, target.namespace);
   const expectedAction = actionUrn(target.action);
   const bound =
     parsed.chainId === target.chainId &&
@@ -161,6 +178,13 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
   //    claimant, while a read that could not be taken is refused as retryable
   //    and never as "not the owner". No cached or last-known owner is ever
   //    consulted in its place.
+  if (input.entitled) {
+    try {
+      return (await input.entitled(parsed.address)) ? { ok: true, account: parsed.address } : { ok: false, error: "not_owner" };
+    } catch {
+      return { ok: false, error: "read_failed" };
+    }
+  }
   let owner: Address | null;
   try {
     owner = await deps.chain.ownerOf(target.contract, target.tokenId);

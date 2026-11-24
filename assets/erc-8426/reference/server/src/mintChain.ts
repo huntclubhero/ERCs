@@ -1,0 +1,200 @@
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  encodeFunctionData,
+  getAddress,
+  keccak256,
+  TransactionReceiptNotFoundError,
+  type Address,
+  type Hex,
+  type LocalAccount,
+  type PublicClient,
+} from "viem";
+
+/// The chain as the mint endpoint sees it (First issuance at mint).
+///
+///  The exchange exists only where the Pass Issuer itself sends the mint, so
+///  the server needs a way to sign one, send it, and read what became of it.
+///  This interface is that way and nothing more, isolated like `ChainReader`
+///  so the suite runs against a fake chain and no node. Everything that
+///  decides anything lives in mint.ts: which transaction nonce a mint takes,
+///  that every hash is on record before it is sent, when a mint is cancelled,
+///  and what the chain shows the outcome to be.
+///
+///  It is written for an externally owned minter account, whose transactions
+///  are numbered by one transaction nonce. A smart account behind a bundler
+///  fits the same shape (the nonce is the sequence under its key, the hash is
+///  the UserOperation hash, and `receipt` returns the logs of its own
+///  UserOperation), and is not built here.
+export interface SignedTransaction {
+  /// The hash the transaction is found by once sent.
+  hash: Hex;
+  /// The signed bytes, kept so the very same transaction can be sent again.
+  raw: Hex;
+}
+
+export interface MintLog {
+  address: Address;
+  topics: readonly Hex[];
+}
+
+/// What became of one transaction of the minter's: the logs are those of the
+///  server's own call and nothing else.
+export interface MintReceipt {
+  status: "success" | "reverted";
+  blockNumber: bigint;
+  logs: readonly MintLog[];
+}
+
+export interface MintChain {
+  /// The account every mint is sent from.
+  readonly minter: Address;
+  /// The newest block the node has.
+  head(): Promise<bigint>;
+  /// How many of the minter's transactions are mined as of `block`: the next
+  ///  transaction nonce to be consumed. This is the only count of the
+  ///  minter's nonce there is; the server stores none.
+  nonceAt(block: bigint): Promise<bigint>;
+  /// The gas a mint to `to` would use as the chain stands, or null when the
+  ///  Contract would refuse it (sold out, paused). Throws when it could not
+  ///  be told.
+  estimateMintGas(to: Address): Promise<bigint | null>;
+  /// Sign the mint of one token to `to` at this transaction nonce with this
+  ///  gas limit. Sends nothing.
+  signMint(to: Address, txNonce: bigint, gas: bigint): Promise<SignedTransaction>;
+  /// Sign a transaction at this transaction nonce that mints nothing and only
+  ///  uses the nonce up. `attempt` counts the cancellations already signed for
+  ///  it; each one offers a higher fee than the last. Sends nothing.
+  signCancel(txNonce: bigint, attempt: number): Promise<SignedTransaction>;
+  /// Hand the signed bytes to the node. Sending bytes the node already has is
+  ///  harmless; a throw means it is not known whether a node took them.
+  send(raw: Hex): Promise<void>;
+  /// The outcome of the transaction with this hash, or null while it is not
+  ///  mined.
+  receipt(hash: Hex): Promise<MintReceipt | null>;
+}
+
+/// topic0 of ERC-721 `Transfer(address,address,uint256)`.
+const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const ZERO_TOPIC = `0x${"0".repeat(64)}`;
+
+/// The token id a receipt shows was minted to `account`, or null when the
+///  receipt resolves nothing. "A call whose logs do not show exactly one
+///  mint, an ERC-721 `Transfer` from the zero address, from the Contract the
+///  challenge names to that account resolves nothing." Only the logs of the
+///  server's own call are in the receipt, so nothing another party minted is
+///  counted.
+export function mintedTokenId(receipt: MintReceipt, contract: Address, account: Address): string | null {
+  if (receipt.status !== "success") {
+    return null;
+  }
+  const to = `0x${account.slice(2).toLowerCase().padStart(64, "0")}`;
+  const mints = receipt.logs.filter(
+    (log) =>
+      getAddress(log.address) === getAddress(contract) &&
+      log.topics.length === 4 &&
+      log.topics[0] === TRANSFER_TOPIC &&
+      log.topics[1] === ZERO_TOPIC &&
+      log.topics[2]?.toLowerCase() === to,
+  );
+  const tokenId = mints[0]?.topics[3];
+  return mints.length === 1 && tokenId !== undefined ? BigInt(tokenId).toString() : null;
+}
+
+const MINT_ABI = [
+  {
+    type: "function",
+    name: "mint",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "to", type: "address" }],
+    outputs: [{ name: "tokenId", type: "uint256" }],
+  },
+] as const;
+
+/// Production mint chain: an externally owned minter over a viem public
+///  client, calling `mint(address)` as the reference Contract defines it.
+///  Transactions are signed locally and sent raw, so the bytes on record are
+///  the bytes that were sent. The suite does not exercise this function (it
+///  needs a node); it is here to show that the interface asks for nothing a
+///  node does not offer.
+///
+///  Fees: a mint offers what the node estimates at signing time. A
+///  cancellation offers twice that, doubled again for each earlier attempt, so
+///  that it outbids the mint it replaces; a deployment bounds that with a
+///  ceiling of its own.
+export function publicClientMintChain(client: PublicClient, account: LocalAccount, contract: Address, chainId: number): MintChain {
+  const sign = async (
+    tx: { to: Address; data?: Hex; gas: bigint; nonce: bigint },
+    feeMultiple: bigint,
+  ): Promise<SignedTransaction> => {
+    const fees = await client.estimateFeesPerGas();
+    const raw = await account.signTransaction({
+      type: "eip1559",
+      chainId,
+      to: tx.to,
+      data: tx.data,
+      gas: tx.gas,
+      nonce: Number(tx.nonce),
+      maxFeePerGas: fees.maxFeePerGas * feeMultiple,
+      maxPriorityFeePerGas: fees.maxPriorityFeePerGas * feeMultiple,
+    });
+    return { hash: keccak256(raw), raw };
+  };
+
+  return {
+    minter: account.address,
+
+    head() {
+      return client.getBlockNumber({ cacheTime: 0 });
+    },
+
+    async nonceAt(block) {
+      return BigInt(await client.getTransactionCount({ address: account.address, blockNumber: block }));
+    },
+
+    async estimateMintGas(to) {
+      try {
+        return await client.estimateContractGas({
+          address: contract,
+          abi: MINT_ABI,
+          functionName: "mint",
+          args: [to],
+          account: account.address,
+        });
+      } catch (error) {
+        // A revert is an answer (the Contract would refuse); anything else is
+        // a read that could not be taken.
+        if (error instanceof BaseError && error.walk((e) => e instanceof ContractFunctionRevertedError)) {
+          return null;
+        }
+        throw error;
+      }
+    },
+
+    signMint(to, txNonce, gas) {
+      const data = encodeFunctionData({ abi: MINT_ABI, functionName: "mint", args: [to] });
+      return sign({ to: contract, data, gas, nonce: txNonce }, 1n);
+    },
+
+    signCancel(txNonce, attempt) {
+      // A transfer of nothing to the minter itself.
+      return sign({ to: account.address, gas: 21_000n, nonce: txNonce }, 2n ** BigInt(attempt + 1));
+    },
+
+    async send(raw) {
+      await client.sendRawTransaction({ serializedTransaction: raw });
+    },
+
+    async receipt(hash) {
+      try {
+        const receipt = await client.getTransactionReceipt({ hash });
+        return { status: receipt.status, blockNumber: receipt.blockNumber, logs: receipt.logs };
+      } catch (error) {
+        if (error instanceof TransactionReceiptNotFoundError) {
+          return null;
+        }
+        throw error;
+      }
+    },
+  };
+}

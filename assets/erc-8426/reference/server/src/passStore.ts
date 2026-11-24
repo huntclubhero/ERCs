@@ -90,10 +90,10 @@ function newCapabilityToken(): string {
 ///  generation, signing, and delivery out; only discovery and rotation live
 ///  here.
 export function createPassStore(config: ServerConfig, now: () => number = Date.now): PassStore {
-  // The acquire and rotate actions always take a signed proof; a capability
-  // link for either would let a bearer URL stand in where the standard
-  // requires a signature.
-  for (const reserved of [config.acquireAction, config.rotateAction]) {
+  // The acquire, rotate and mint actions always take a signed proof; a
+  // capability link for any of them would let a bearer URL stand in where the
+  // standard requires a signature.
+  for (const reserved of [config.acquireAction, config.rotateAction, config.mintAction]) {
     if (config.capabilityActions.includes(reserved)) {
       throw new Error(`capabilityActions must not include the reserved action "${reserved}"`);
     }
