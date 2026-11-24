@@ -71,6 +71,10 @@ export interface PassStore {
   ///  account's own acquire or rotate proof. Once they were, a repeat of the
   ///  account's mint request carries no manifest.
   issuedOnProof(tokenId: string, account: Address): boolean;
+  /// The block of the read on which the account passes are issued to was last
+  ///  found entitled, or undefined where the pass was never dated (issued on a
+  ///  read that named no block) or none is issued.
+  datedAt(tokenId: string): bigint | undefined;
   /// A later read found the account the passes are issued to still entitled:
   ///  the pass's date moves forward to that read's block.
   foundEntitled(tokenId: string, account: Address, block: bigint): void;
@@ -238,6 +242,10 @@ export function createPassStore(config: ServerConfig, now: () => number = Date.n
 
     issuedOnProof(tokenId, account) {
       return onProof.has(`${normalizeTokenId(tokenId)}:${getAddress(account)}`);
+    },
+
+    datedAt(tokenId) {
+      return datedAt.get(normalizeTokenId(tokenId));
     },
 
     foundEntitled(tokenId, account, block) {

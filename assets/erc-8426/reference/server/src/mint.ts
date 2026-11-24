@@ -484,7 +484,15 @@ async function answerMinted(record: MintRecord, deps: MintDeps, nowMs: number): 
   //    already issued to it (a repeat, or a first answer whose record could
   //    not be written), URLs are issued to it and every URL issued to any
   //    other account for this token id is retired. Another account can hold
-  //    URLs for the id: a reorganization can give it this id first.
+  //    URLs for the id: a reorganization can give it this id first. As for
+  //    any claim, that retirement is compared with the block on which the
+  //    other account was last found entitled: a read older than it may
+  //    reflect an earlier state of the chain, and is `read_failed`, with
+  //    nothing retired or issued.
+  const held = passStore.datedAt(tokenId);
+  if (last !== undefined && !issuedToAccount && held !== undefined && head < held) {
+    return refusal(503, "read_failed");
+  }
   let manifest: PassManifest;
   if (issuedToAccount) {
     passStore.foundEntitled(tokenId, account, head);

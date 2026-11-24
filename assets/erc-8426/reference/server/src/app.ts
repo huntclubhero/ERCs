@@ -328,8 +328,15 @@ export function createApp(deps: AppDeps): Express {
         // server's entitlement is bare ownerOf, so at most one account is
         // entitled at a time and the per-account rule reduces to: a proven
         // account that is not the account passes were last issued to is
-        // making its first claim, the previous account has lost entitlement,
-        // so its URLs are retired before the manifest is returned. The very
+        // making its first claim, and the read behind it finds the previous
+        // account no longer entitled, so the previous account's URLs are
+        // retired before the manifest is returned, under the same test as
+        // this server's own read: where the claim's read is older than the
+        // block on which the previous account was last found entitled, it may
+        // reflect an earlier state of the chain, so the claim is answered
+        // read_failed and nothing is retired or issued. Where the previous
+        // account's pass holds no block, or the claim's read names none, the
+        // two cannot be compared, and the claim is served. The very
         // first claim for a token rotates too: links a pass generator minted
         // before any claim were issued to no one (issuedTo undefined) and
         // would refuse the owner's own tap as not_owner, so they are re-minted
@@ -341,6 +348,11 @@ export function createApp(deps: AppDeps): Express {
         // set of issued-to accounts per token and retires only the URLs of
         // the account whose entitlement ended.
         const last = passStore.lastIssuedTo(tokenId);
+        const held = passStore.datedAt(tokenId);
+        if (last !== undefined && !isAddressEqual(last, gate.account) && held !== undefined && gate.block !== undefined && gate.block < held) {
+          refuse(res, 503, { error: "read_failed" });
+          return;
+        }
         passStore.recordIssuance(tokenId, gate.account, { block: gate.block });
         if (last === undefined || !isAddressEqual(last, gate.account)) {
           passStore.rotateOnTransfer(tokenId);

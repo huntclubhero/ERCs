@@ -1383,6 +1383,41 @@ describe("what an independent review found", () => {
     expect((await request(h.app).get(othersUrl)).status).toBe(404);
   });
 
+  it("answers the mint answer read_failed, retiring nothing, where its read is older than the block the other account was last found entitled at", async () => {
+    const h = build();
+    const other = newSigner();
+    h.chain.mintFromElsewhere(other.address);
+    const { signer, again } = await begin(h);
+    h.chain.mine();
+    const claimOther = async () => {
+      const challenge = await request(h.app).get(`/manifest/1/challenge?address=${other.address}`);
+      const message = challenge.body.message as string;
+      return withProof(request(h.app).get("/manifest/1"), message, await other.signMessage({ message }));
+    };
+    expect((await claimOther()).status).toBe(200);
+    // The other account is found entitled again three blocks later.
+    h.chain.mine(3);
+    const acquired = await claimOther();
+    expect(h.passStore.datedAt("1")).toBe(4n);
+    const othersUrl = new URL(acquired.body.formats.apple as string).pathname;
+    // A deep reorganization gives token 1 to the minted account.
+    h.chain.reorganize(4, (txs) => [...txs].reverse());
+    h.chain.mine(DEPTH);
+    await advanceLine(h.deps);
+    expect((await h.store.all())[0]?.state).toBe("minted");
+    // A node at a block after the mint and before that date.
+    h.chain.lag = 4;
+    const stale = await again();
+    expect(stale.status).toBe(503);
+    expect(stale.body).toEqual({ error: "read_failed" });
+    expect((await request(h.app).get(othersUrl)).status).toBe(200);
+    h.chain.lag = 0;
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(h.passStore.lastIssuedTo("1")).toBe(signer.address);
+    expect((await request(h.app).get(othersUrl)).status).toBe(404);
+  });
+
   it("a holder whose first poll comes five minutes after the timer decided the mint gets the manifest with the first signature", async () => {
     const h = build();
     const { again } = await begin(h);

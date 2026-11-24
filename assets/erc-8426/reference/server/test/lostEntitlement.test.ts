@@ -9,6 +9,7 @@ import { createPassStore } from "../src/passStore.js";
 import { createApp } from "../src/app.js";
 import { createClock, newSigner, withProof } from "./helpers.js";
 import { FakeMintChain } from "./fakeMintChain.js";
+import type { ChainReader } from "../src/chainReader.js";
 
 /// Losing entitlement on the ERC-721 path (Gated acquisition): "A Pass Issuer
 ///  also observes such a loss by its own fresh read: a read that finds an
@@ -24,13 +25,20 @@ function build() {
   const clock = createClock();
   const chain = new FakeMintChain(config.contract);
   const passStore = createPassStore(config, clock.now);
-  const app = createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain, passStore, now: clock.now });
+  // The reader the server is given. It names its head while `dated` is on;
+  // turned off, it reads the owner and cannot say at which block.
+  const reader: ChainReader & { dated: boolean } = {
+    dated: true,
+    ownerOf: (contract, tokenId, block) => chain.ownerOf(contract, tokenId, block),
+  };
+  Object.defineProperty(reader, "head", { get: () => (reader.dated ? () => chain.head() : undefined) });
+  const app = createApp({ config, nonces: createNonceStore(), verifier: eoaSignatureVerifier(), chain: reader, passStore, now: clock.now });
   /// Mint the next token to `owner`, as the Contract's own minter would.
   const mintTo = (owner: PrivateKeyAccount): void => {
     chain.mintFromElsewhere(owner.address);
     chain.mine();
   };
-  return { app, config, chain, passStore, mintTo };
+  return { app, config, chain, reader, passStore, mintTo };
 }
 type H = ReturnType<typeof build>;
 
@@ -109,5 +117,69 @@ describe("losing entitlement, found by the issuer's own fresh read (ERC-721)", (
     expect((await request(h.app).post(link)).status).toBe(200);
     expect((await request(h.app).get(path(bought.formats.apple))).status).toBe(200);
     expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+  });
+});
+
+describe("a claim by another account is compared with the block held for the account before it", () => {
+  it("answers a claim whose read is older than the block the previous account was last found entitled at as read_failed, and retires nothing", async () => {
+    const h = build();
+    const first = newSigner();
+    const second = newSigner();
+    h.mintTo(first);
+    // The token moves to the second account, which claims and is dated there.
+    h.chain.transfer("1", second.address);
+    const held = (await claim(h, second)).body;
+    const link = feedLink(h);
+    // A node behind that block still shows the first account as the owner.
+    h.chain.lag = 1;
+    const stale = await claim(h, first);
+    expect(stale.status).toBe(503);
+    expect(stale.body).toEqual({ error: "read_failed" });
+    expect(stale.headers["retry-after"]).toBeDefined();
+    h.chain.lag = 0;
+    // Nothing was retired or issued: the second account's pass is untouched.
+    expect(h.passStore.lastIssuedTo("1")).toBe(second.address);
+    expect((await request(h.app).get(path(held.formats.apple))).status).toBe(200);
+    expect((await request(h.app).post(link)).status).toBe(200);
+  });
+
+  it("serves a claim whose read is at or after that block and retires the previous account's URLs", async () => {
+    const h = build();
+    const seller = newSigner();
+    const buyer = newSigner();
+    h.mintTo(seller);
+    const sold = (await claim(h, seller)).body;
+    h.chain.transfer("1", buyer.address);
+    expect((await claim(h, buyer)).status).toBe(200);
+    expect((await request(h.app).get(path(sold.formats.apple))).status).toBe(404);
+  });
+
+  it("serves a claim where the previous account's pass holds no block, and retires its URLs", async () => {
+    const h = build();
+    const seller = newSigner();
+    const buyer = newSigner();
+    h.mintTo(seller);
+    // Issued before this server kept a block: the reader could not date it.
+    h.reader.dated = false;
+    const sold = (await claim(h, seller)).body;
+    h.reader.dated = true;
+    h.chain.transfer("1", buyer.address);
+    expect((await claim(h, buyer)).status).toBe(200);
+    expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+    expect((await request(h.app).get(path(sold.formats.apple))).status).toBe(404);
+  });
+
+  it("serves a claim whose read it cannot compare with the block it holds, and retires the previous account's URLs", async () => {
+    const h = build();
+    const seller = newSigner();
+    const buyer = newSigner();
+    h.mintTo(seller);
+    const sold = (await claim(h, seller)).body;
+    h.chain.transfer("1", buyer.address);
+    // The read behind the claim names no block.
+    h.reader.dated = false;
+    expect((await claim(h, buyer)).status).toBe(200);
+    expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+    expect((await request(h.app).get(path(sold.formats.apple))).status).toBe(404);
   });
 });
