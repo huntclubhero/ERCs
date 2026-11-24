@@ -1923,6 +1923,18 @@ describe("what an independent review found", () => {
     expect(h.chain.settledNonces).toEqual([record!.txNonce]);
   });
 
+  it("tells the mint chain a nonce is decided only once the outcome is written: a write the store did not take decides nothing", async () => {
+    const h = build();
+    await begin(h);
+    settle(h);
+    h.store.silentUpdates = true;
+    await advanceLine(h.deps);
+    expect([(await h.store.all())[0]?.state, h.chain.settledNonces]).toEqual(["open", []]);
+    h.store.silentUpdates = false;
+    await advanceLine(h.deps);
+    expect([(await h.store.all())[0]?.state, h.chain.settledNonces]).toEqual(["minted", [0n]]);
+  });
+
   it("leaves an action named mint to the issuer when no mint endpoint is served", async () => {
     const config = defaultConfig({ manifestMode: "gated", capabilityActions: ["mint"] });
     const chain = new FakeMintChain(config.contract);

@@ -713,19 +713,25 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFro
   // `delayed`: the time is the server's to keep).
   const late = !aheadUnpaid && pastDocumentedTime(record, deps.config, nowMs);
   switch (said.outcome) {
+    // What is kept for the nonce is dropped only once the outcome is on
+    // record: a write the store did not take decides nothing.
     case "minted":
-      await deps.mintStore.update(
-        record.nonce,
-        record.version,
-        said.tokenIds.length === 1
-          ? { state: "minted", tokenId: said.tokenIds[0], mintBlock: said.block, decidedAtMs: nowMs }
-          : { state: "minted_several", tokenIds: said.tokenIds, mintBlock: said.block, decidedAtMs: nowMs },
-      );
-      settle(record, deps);
+      if (
+        await deps.mintStore.update(
+          record.nonce,
+          record.version,
+          said.tokenIds.length === 1
+            ? { state: "minted", tokenId: said.tokenIds[0], mintBlock: said.block, decidedAtMs: nowMs }
+            : { state: "minted_several", tokenIds: said.tokenIds, mintBlock: said.block, decidedAtMs: nowMs },
+        )
+      ) {
+        settle(record, deps);
+      }
       return { delayed: false };
     case "not_minted":
-      await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" });
-      settle(record, deps);
+      if (await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" })) {
+        settle(record, deps);
+      }
       return { delayed: false };
     case "not_deep_yet":
       return { delayed: late };
