@@ -120,15 +120,16 @@ export const MAX_CANCELLATIONS = 6;
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const ZERO_TOPIC = `0x${"0".repeat(64)}`;
 
-/// The token id a receipt shows was minted to `account`, or null when the
-///  receipt resolves nothing. "A call whose logs do not show exactly one
-///  mint, an ERC-721 `Transfer` from the zero address, from the Contract the
-///  challenge names to that account resolves nothing." Only the logs of the
-///  server's own call are in the receipt, so nothing another party minted is
-///  counted.
-export function mintedTokenId(receipt: MintReceipt, contract: Address, account: Address): string | null {
+/// Every token id a receipt shows was minted to `account`: "A mint is an
+///  ERC-721 `Transfer` from the zero address, from the Contract the challenge
+///  names, to the account stored with the challenge nonce." None is
+///  `not_minted`; exactly one is the token of the request; more than one
+///  resolves nothing and is `already_minted` with every one of them. Only the
+///  logs of the server's own call are in the receipt, so nothing another
+///  party minted is counted. A revert minted nothing.
+export function mintedTokenIds(receipt: MintReceipt, contract: Address, account: Address): string[] {
   if (receipt.status !== "success") {
-    return null;
+    return [];
   }
   const to = `0x${account.slice(2).toLowerCase().padStart(64, "0")}`;
   const mints = receipt.logs.filter(
@@ -139,8 +140,7 @@ export function mintedTokenId(receipt: MintReceipt, contract: Address, account: 
       log.topics[1] === ZERO_TOPIC &&
       log.topics[2]?.toLowerCase() === to,
   );
-  const tokenId = mints[0]?.topics[3];
-  return mints.length === 1 && tokenId !== undefined ? BigInt(tokenId).toString() : null;
+  return mints.map((log) => BigInt(log.topics[3]!).toString());
 }
 
 const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)");

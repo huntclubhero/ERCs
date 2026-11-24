@@ -10,7 +10,7 @@ import { createNonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
 import { createMintStore, type MintStore } from "../src/mintStore.js";
-import { mintedTokenId } from "../src/mintChain.js";
+import { mintedTokenIds } from "../src/mintChain.js";
 import { advanceLine, pickupHashOf, type MintDeps } from "../src/mint.js";
 import { buildMintChallengeMessage } from "../src/siwe.js";
 import { createApp } from "../src/app.js";
@@ -821,21 +821,58 @@ describe("exactly one mint, in the logs of the issuer's own call", () => {
   const receipt = (logs: ReturnType<typeof mintLog>[], status: "success" | "reverted" = "success") => ({ status, blockNumber: 1n, logs });
 
   it("takes the token id from one mint of the Contract to the account", () => {
-    expect(mintedTokenId(receipt([mintLog(account, 412n)]), contract, account)).toBe("412");
+    expect(mintedTokenIds(receipt([mintLog(account, 412n)]), contract, account)).toEqual(["412"]);
   });
 
-  it("resolves nothing when the logs show two mints to the account, or none", () => {
-    expect(mintedTokenId(receipt([mintLog(account, 1n), mintLog(account, 2n)]), contract, account)).toBeNull();
-    expect(mintedTokenId(receipt([]), contract, account)).toBeNull();
+  it("takes every token when the logs show two mints to the account, and none when they show none", () => {
+    expect(mintedTokenIds(receipt([mintLog(account, 1n), mintLog(account, 2n)]), contract, account)).toEqual(["1", "2"]);
+    expect(mintedTokenIds(receipt([]), contract, account)).toEqual([]);
   });
 
-  it("resolves nothing for a mint to another account, a mint of another contract, a transfer that is not a mint, or a revert", () => {
+  it("takes nothing for a mint to another account, a mint of another contract, a transfer that is not a mint, or a revert", () => {
     const other = newSigner().address;
-    expect(mintedTokenId(receipt([mintLog(other, 1n)]), contract, account)).toBeNull();
-    expect(mintedTokenId(receipt([mintLog(account, 1n, other)]), contract, account)).toBeNull();
+    expect(mintedTokenIds(receipt([mintLog(other, 1n)]), contract, account)).toEqual([]);
+    expect(mintedTokenIds(receipt([mintLog(account, 1n, other)]), contract, account)).toEqual([]);
     const moved = { address: contract, topics: [transfer, word(other), word(account), word(1n)] as const };
-    expect(mintedTokenId(receipt([moved]), contract, account)).toBeNull();
-    expect(mintedTokenId(receipt([mintLog(account, 1n)], "reverted"), contract, account)).toBeNull();
+    expect(mintedTokenIds(receipt([moved]), contract, account)).toEqual([]);
+    expect(mintedTokenIds(receipt([mintLog(account, 1n)], "reverted"), contract, account)).toEqual([]);
+  });
+});
+
+describe("a mint whose logs show more than one token to the account", () => {
+  it("is answered already_minted with tokenIds and never not_minted, and the rule counts each token", async () => {
+    const h = build({ mintsPerAccount: 2 });
+    h.chain.doubleMints = true;
+    const { signer, again } = await begin(h);
+    settle(h);
+    const answer = await again();
+    expect(answer.status).toBe(409);
+    expect(answer.body).toEqual({ error: "already_minted", tokenIds: ["1", "2"] });
+    // Two tokens count as two mints: a limit of two admits no other.
+    const challenge = await getChallenge(h, signer.address);
+    expect(challenge.status).toBe(409);
+    expect(challenge.body).toEqual({ error: "already_minted", tokenIds: ["1", "2"] });
+  });
+
+  it("is answered already_minted with tokenIds after the repeat window too, never 200 with one tokenId", async () => {
+    const h = build();
+    h.chain.doubleMints = true;
+    const { again } = await begin(h);
+    settle(h);
+    await advanceLine(h.deps);
+    h.clock.advance(seconds(h.config.mintRepeatWindowSeconds + 1));
+    const late = await again();
+    expect(late.status).toBe(409);
+    expect(late.body).toEqual({ error: "already_minted", tokenIds: ["1", "2"] });
+  });
+
+  it("is found as such in the Contract's logs when the node serves no receipt of the mint", async () => {
+    const h = build();
+    h.chain.doubleMints = true;
+    const { again } = await begin(h);
+    h.chain.hideReceipts = true;
+    settle(h);
+    expect((await again()).body).toEqual({ error: "already_minted", tokenIds: ["1", "2"] });
   });
 });
 

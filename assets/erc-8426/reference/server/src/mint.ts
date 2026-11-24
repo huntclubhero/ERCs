@@ -5,8 +5,8 @@ import type { ServerConfig } from "./config.js";
 import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassManifest, PassStore } from "./passStore.js";
-import { MAX_CANCELLATIONS, mintedTokenId, SendRefused, type MintChain } from "./mintChain.js";
-import { countsAsMint, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
+import { MAX_CANCELLATIONS, mintedTokenIds, SendRefused, type MintChain } from "./mintChain.js";
+import { mintsCountedIn, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
 import { buildMintChallengeMessage, generateSiweNonce, parseSiweMessage } from "./siwe.js";
@@ -134,16 +134,16 @@ export function pickupHashOf(pickup: string): string {
 ///  the node did not answer or has not reached its mint.
 async function mintedFor(records: MintRecord[], deps: MintDeps): Promise<{ tokenIds: string[]; pending?: true }> {
   const tokenIds: string[] = [];
-  const minted = records.filter((record) => record.state === "minted" && record.tokenId !== undefined);
+  const minted = records.filter((record) => record.state === "minted" || record.state === "minted_several");
   const head = minted.length === 0 ? 0n : await deps.mintChain.head();
   for (const record of minted) {
-    if (record.tokenId !== undefined) {
-      if (head < record.mintBlock!) {
-        throw new Error("the node is behind the block that holds the mint");
-      }
-      const owner = await deps.chain.ownerOf(deps.config.contract, record.tokenId, head);
+    if (head < record.mintBlock!) {
+      throw new Error("the node is behind the block that holds the mint");
+    }
+    for (const tokenId of record.tokenIds ?? [record.tokenId!]) {
+      const owner = await deps.chain.ownerOf(deps.config.contract, tokenId, head);
       if (owner !== null && isAddressEqual(owner, record.account)) {
-        tokenIds.push(record.tokenId);
+        tokenIds.push(tokenId);
       }
     }
   }
@@ -187,7 +187,7 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   if (names.pending) {
     return { status: 202, body: names };
   }
-  if (records.filter(countsAsMint).length >= config.mintsPerAccount) {
+  if (mintsCountedIn(records) >= config.mintsPerAccount) {
     return refusal(409, "already_minted", names);
   }
 
@@ -399,6 +399,9 @@ async function standing(record: MintRecord, deps: MintDeps, nowMs: number): Prom
     case "not_minted":
       return refusal(409, "not_minted");
     case "already_minted":
+    // A mint that minted more than one token resolves nothing, inside the
+    // repeat window and after it: `already_minted` with `tokenIds`.
+    case "minted_several":
       try {
         return refusal(409, "already_minted", await mintedFor(await deps.mintStore.byAccount(record.account), deps));
       } catch {
@@ -564,7 +567,13 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
   const said = await node(() => chainSays(record, deps, others));
   switch (said.outcome) {
     case "minted":
-      await deps.mintStore.update(record.nonce, record.version, { state: "minted", tokenId: said.tokenId, mintBlock: said.block, decidedAtMs: nowMs });
+      await deps.mintStore.update(
+        record.nonce,
+        record.version,
+        said.tokenIds.length === 1
+          ? { state: "minted", tokenId: said.tokenIds[0], mintBlock: said.block, decidedAtMs: nowMs }
+          : { state: "minted_several", tokenIds: said.tokenIds, mintBlock: said.block, decidedAtMs: nowMs },
+      );
       return false;
     case "not_minted":
       await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" });
@@ -581,7 +590,7 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
 ///     is not yet the stated depth deep.
 ///   - "nothing_mined": the transaction nonce is not consumed.
 type ChainSays =
-  | { outcome: "minted"; tokenId: string; block: bigint }
+  | { outcome: "minted"; tokenIds: string[]; block: bigint }
   | { outcome: "not_minted" }
   | { outcome: "not_deep_yet" }
   | { outcome: "nothing_mined" };
@@ -609,10 +618,10 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
     if (receipt.blockNumber > deep) {
       continue;
     }
-    // A cancellation, a revert, or logs that do not show exactly one mint to
-    // the account: the proof resolves nothing.
-    const tokenId = sent.kind === "mint" ? mintedTokenId(receipt, config.contract, record.account) : null;
-    return tokenId === null ? { outcome: "not_minted" } : { outcome: "minted", tokenId, block: receipt.blockNumber };
+    // A cancellation or a revert minted nothing. Logs that show one mint to
+    // the account name the token; more than one, every token.
+    const tokenIds = sent.kind === "mint" ? mintedTokenIds(receipt, config.contract, record.account) : [];
+    return tokenIds.length === 0 ? { outcome: "not_minted" } : { outcome: "minted", tokenIds, block: receipt.blockNumber };
   }
   if (mined) {
     return { outcome: "not_deep_yet" };
@@ -645,14 +654,13 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
   const mints = (await chain.mintsTo(record.account, from, deep)).filter(
     (found) => isAddressEqual(found.from, record.minter!) && found.nonce === txNonce && !others.has(found.transactionHash),
   );
-  const [only] = mints;
-  if (only === undefined) {
+  // One transaction consumed the nonce, so every mint left is from it: none
+  // is `not_minted`, one is the token, more than one is every token.
+  const [first] = mints;
+  if (first === undefined) {
     return { outcome: "not_minted" };
   }
-  if (mints.length > 1) {
-    throw new Error("more than one mint to the account where the nonce was consumed: an operator decides");
-  }
-  return { outcome: "minted", tokenId: only.tokenId, block: only.blockNumber };
+  return { outcome: "minted", tokenIds: mints.map((found) => found.tokenId), block: first.blockNumber };
 }
 
 /// What to send next for a record whose place is not consumed: the mint

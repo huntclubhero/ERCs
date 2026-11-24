@@ -51,10 +51,14 @@ export interface IssuedMintChallenge {
 /// Where a verified mint proof stands.
 ///   - "open": pending. The record is written and the outcome is not decided.
 ///   - "minted": the mint is `mintDepthBlocks` deep; `tokenId` is on record.
+///   - "minted_several": decided, and the mint's logs show more than one
+///     token to the account. The proof resolves nothing; every one of them is
+///     in `tokenIds`, each counts under the rule, and every answer is
+///     `already_minted` with `tokenIds`, inside the repeat window and after.
 ///   - "not_minted": decided, and no token was minted for this proof.
 ///   - "already_minted", "not_eligible": the eligibility rule did not admit
 ///     the proof when the record was to be written. Nothing was sent.
-export type MintState = "open" | "minted" | "not_minted" | "already_minted" | "not_eligible";
+export type MintState = "open" | "minted" | "minted_several" | "not_minted" | "already_minted" | "not_eligible";
 
 /// One thing sent, or about to be sent, at the record's transaction nonce.
 export interface SentTransaction {
@@ -91,8 +95,10 @@ export interface MintRecord {
   sinceBlock?: bigint;
   /// Everything sent at `txNonce`, each recorded before it is sent.
   sent: SentTransaction[];
-  /// Taken from the chain when the outcome is decided, never earlier.
+  /// Taken from the chain when the outcome is decided, never earlier: the
+  ///  token of a mint that minted one, or every token of one that minted more.
   tokenId?: string;
+  tokenIds?: string[];
   mintBlock?: bigint;
   /// When the outcome was decided as minted. The repeat window runs from
   ///  here.
@@ -145,12 +151,25 @@ export interface MintStore {
   open(): Promise<MintRecord[]>;
 }
 
-/// Whether a record counts as a mint under the eligibility limit. "A pending
-///  mint counts as a mint", and a minted token counts whether or not the
-///  account still holds it. A mint decided as not minted, and a refusal,
-///  count for nothing.
-export function countsAsMint(record: MintRecord): boolean {
-  return record.state === "open" || record.state === "minted";
+/// How many mints a record counts as under the eligibility limit. "A pending
+///  mint included", and a minted token counts whether or not the account
+///  still holds it; a mint that minted more than one token counts each. A
+///  mint decided as not minted, and a refusal, count for nothing.
+export function mintsCounted(record: MintRecord): number {
+  switch (record.state) {
+    case "open":
+    case "minted":
+      return 1;
+    case "minted_several":
+      return record.tokenIds!.length;
+    default:
+      return 0;
+  }
+}
+
+/// The mints the records count as, together.
+export function mintsCountedIn(records: MintRecord[]): number {
+  return records.reduce((total, record) => total + mintsCounted(record), 0);
 }
 
 export function createMintStore(): MintStore {
@@ -158,7 +177,7 @@ export function createMintStore(): MintStore {
   const records = new Map<string, MintRecord>();
 
   // Callers get copies, so a record changes only through `update`.
-  const copy = (record: MintRecord): MintRecord => ({ ...record, sent: [...record.sent] });
+  const copy = (record: MintRecord): MintRecord => ({ ...record, sent: [...record.sent], ...(record.tokenIds ? { tokenIds: [...record.tokenIds] } : {}) });
   const all = () => [...records.values()];
 
   return {
@@ -192,7 +211,7 @@ export function createMintStore(): MintStore {
         return copy(existing);
       }
       const account = getAddress(input.account);
-      const mints = all().filter((r) => r.account === account && countsAsMint(r)).length;
+      const mints = mintsCountedIn(all().filter((r) => r.account === account));
       const record: MintRecord = {
         nonce: input.nonce,
         version: 1,

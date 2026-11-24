@@ -43,6 +43,7 @@ interface FakeTx {
   attempt?: number;
   held?: boolean;
   reverts?: boolean;
+  doubles?: boolean;
 }
 
 interface State {
@@ -67,6 +68,9 @@ export class FakeMintChain implements MintChain, ChainReader {
 
   holdMints = false;
   revertMints = false;
+  /// Mints included while this is on mint two tokens to the account in one
+  ///  call, as a Contract whose mint runs code that mints again would.
+  doubleMints = false;
   soldOut = false;
   failReceipts = false;
   hideReceipts = false;
@@ -183,7 +187,7 @@ export class FakeMintChain implements MintChain, ChainReader {
         }
         const rivals = this.pool.filter((tx) => ready(tx) && tx.from === first.from);
         const tx = oldestFirst ? first : rivals[rivals.length - 1]!;
-        block.push({ ...tx, reverts: tx.kind === "mint" && this.revertMints });
+        block.push({ ...tx, reverts: tx.kind === "mint" && this.revertMints, doubles: tx.kind === "mint" && this.doubleMints });
         counts.set(tx.from, tx.nonce + 1n);
         // Everything else waiting at that nonce can never be included now.
         this.pool = this.pool.filter((p) => !(p.from === tx.from && p.nonce === tx.nonce));
@@ -283,10 +287,12 @@ export class FakeMintChain implements MintChain, ChainReader {
             receipt.status = "reverted";
           } else {
             mintsInBlock += 1;
-            state.nextId += 1n;
-            state.owners.set(state.nextId.toString(), tx.to!);
-            state.mints.push({ to: tx.to!, tokenId: state.nextId.toString(), blockNumber: BigInt(n), transactionHash: tx.hash, from: tx.from, nonce: tx.nonce });
-            receipt.logs = [{ address: this.contract, topics: [TRANSFER_TOPIC, word(0n), word(tx.to!), word(state.nextId)] }];
+            for (let minted = 0; minted < (tx.doubles ? 2 : 1); minted += 1) {
+              state.nextId += 1n;
+              state.owners.set(state.nextId.toString(), tx.to!);
+              state.mints.push({ to: tx.to!, tokenId: state.nextId.toString(), blockNumber: BigInt(n), transactionHash: tx.hash, from: tx.from, nonce: tx.nonce });
+              receipt.logs = [...receipt.logs, { address: this.contract, topics: [TRANSFER_TOPIC, word(0n), word(tx.to!), word(state.nextId)] }];
+            }
           }
         }
         state.receipts.set(tx.hash, receipt);
