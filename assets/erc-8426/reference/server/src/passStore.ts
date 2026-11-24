@@ -67,9 +67,12 @@ export interface PassStore {
   lastIssuedTo(tokenId: string): Address | undefined;
   /// Record that passes are issued to `account`, on a fresh read that found
   ///  it entitled. `block` is the block of that read, where the reader names
-  ///  one: it dates the pass. `byMint` marks the one issuance that is made on
-  ///  a mint proof (First issuance at mint) and not on the account's own
-  ///  acquire or rotate proof.
+  ///  one: it dates the pass. Where passes are already issued to the same
+  ///  account and dated, the date only moves forward, as on any read that
+  ///  finds that account entitled (`foundEntitled`): a repeat claim through a
+  ///  node behind never makes the pass look older than a read already seen.
+  ///  `byMint` marks the one issuance that is made on a mint proof (First
+  ///  issuance at mint) and not on the account's own acquire or rotate proof.
   recordIssuance(tokenId: string, account: Address, read?: { block?: bigint; byMint?: boolean }): void;
   /// Whether passes for the token were ever issued or rotated on this
   ///  account's own acquire or rotate proof. Once they were, a repeat of the
@@ -233,8 +236,14 @@ export function createPassStore(config: ServerConfig, now: () => number = Date.n
 
     recordIssuance(tokenId, account, read = {}) {
       const id = normalizeTokenId(tokenId);
+      const dated = datedAt.get(id);
+      const same = issuedTo.get(id) === getAddress(account);
       issuedTo.set(id, getAddress(account));
-      if (read.block === undefined) {
+      if (same && dated !== undefined) {
+        if (read.block !== undefined && read.block > dated) {
+          datedAt.set(id, read.block);
+        }
+      } else if (read.block === undefined) {
         datedAt.delete(id);
       } else {
         datedAt.set(id, read.block);

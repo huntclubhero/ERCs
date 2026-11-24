@@ -182,4 +182,29 @@ describe("a claim by another account is compared with the block held for the acc
     expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
     expect((await request(h.app).get(path(sold.formats.apple))).status).toBe(404);
   });
+
+  it("moves the date of a pass only forward on a repeat claim by the same account, so a stale claim by an earlier owner is read_failed", async () => {
+    const h = build();
+    const holder = newSigner();
+    const earlier = newSigner();
+    h.mintTo(holder); // block 1
+    h.chain.transfer("1", earlier.address); // block 2
+    h.chain.transfer("1", holder.address); // block 3
+    h.chain.mine(7); // head 10
+    const held = (await claim(h, holder)).body;
+    expect(h.passStore.datedAt("1")).toBe(10n);
+    // The holder claims again through a node far behind, which still shows
+    // it the owner (block 1). The pass keeps the newer date.
+    h.chain.lag = 9;
+    expect((await claim(h, holder)).status).toBe(200);
+    expect(h.passStore.datedAt("1")).toBe(10n);
+    // The account that held the token at block 2 claims through a node at
+    // block 2: older than the block the holder was last found entitled at.
+    h.chain.lag = 8;
+    const stale = await claim(h, earlier);
+    expect([stale.status, stale.body]).toEqual([503, { error: "read_failed" }]);
+    h.chain.lag = 0;
+    expect(h.passStore.lastIssuedTo("1")).toBe(holder.address);
+    expect((await request(h.app).get(path(held.formats.apple))).status).toBe(200);
+  });
 });
