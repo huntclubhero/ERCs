@@ -7,7 +7,7 @@ import type { PrivateKeyAccount } from "viem/accounts";
 
 import { defaultConfig, type ServerConfig } from "../src/config.js";
 import { createNonceStore } from "../src/nonceStore.js";
-import { eoaSignatureVerifier, type SignatureVerifier } from "../src/verifiers.js";
+import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
 import { createMintStore } from "../src/mintStore.js";
 import { mintedTokenId } from "../src/mintChain.js";
@@ -158,6 +158,10 @@ describe("the mint challenge (First issuance at mint)", () => {
     const res = await request(h.app).post("/mint").set("Wallet-Pass-Pickup", newPickup());
     expect(res.status).toBe(401);
     expect(res.body).toEqual({ error: "proof_required", challenge: "https://issuer.example/mint/challenge" });
+    // With neither proof nor pickup value, the missing proof is what is named.
+    const bare = await request(h.app).post("/mint");
+    expect(bare.status).toBe(401);
+    expect(bare.body.error).toBe("proof_required");
   });
 });
 
@@ -223,6 +227,33 @@ describe("a mint proof and an acquire proof never stand in for each other", () =
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("binding_mismatch");
     expect(h.chain.sends).toHaveLength(0);
+  });
+
+  it("answers a signature check that could not be taken as read_failed, and leaves the proof good", async () => {
+    let down = true;
+    const eoa = eoaSignatureVerifier();
+    const h = build(
+      {},
+      {
+        verifier: {
+          async verify(input) {
+            if (down) {
+              throw new VerifierUnavailable("the account's validation could not be read");
+            }
+            return eoa.verify(input);
+          },
+        },
+      },
+    );
+    const pickup = newPickup();
+    const proof = await signMint(h, newSigner(), pickup);
+    const res = await present(h.app, proof, pickup);
+    expect(res.status).toBe(503);
+    expect(res.body.error).toBe("read_failed");
+    expect(await h.store.all()).toHaveLength(0);
+    down = false;
+    // Nothing was spent: the same proof is presented again and mints.
+    expect((await present(h.app, proof, pickup)).status).toBe(202);
   });
 
   it("refuses a mint proof signed by another key, and sends no mint", async () => {
@@ -361,6 +392,18 @@ describe("the pickup value", () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("invalid_request");
     expect(h.chain.sends).toHaveLength(0);
+  });
+
+  it("refuses a pickup value shorter than 22 characters or outside the base64url alphabet", async () => {
+    const h = build();
+    const proof = await signMint(h, newSigner(), newPickup(), false);
+    for (const bad of ["short", "a".repeat(21), `${"a".repeat(21)}+`, `${"a".repeat(22)} b`]) {
+      const res = await present(h.app, proof, bad);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("invalid_request");
+    }
+    expect(await h.store.all()).toHaveLength(0);
+    expect((await present(h.app, proof, "a".repeat(22))).status).toBe(202);
   });
 
   it("lets the first presentation set the value when no hash was sent, and refuses every later one that differs", async () => {
@@ -668,6 +711,25 @@ describe("pending, and how it ends", () => {
     expect(answer.body.tokenId).toBe("1");
   });
 
+  it("keeps a mint pending, and never answers not_minted, while its transaction nonce was consumed by a transaction that is not on the record", async () => {
+    const h = build();
+    // The record takes place 0, and the node refuses the mint for now.
+    h.chain.refuseSends = true;
+    const { signer, again } = await begin(h);
+    // The operator sends a transaction of their own from the minter: it
+    // consumes place 0, and nothing on the record says what it was.
+    h.chain.refuseSends = false;
+    h.chain.useMinterNonce(1);
+    for (let round = 0; round < 3; round += 1) {
+      h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
+      h.chain.mine(DEPTH + 1);
+      expect((await again()).body).toEqual({ pending: true });
+    }
+    expect((await h.store.all())[0]?.state).toBe("open");
+    // Still counted: no second challenge is issued for the account.
+    expect((await getChallenge(h, signer.address)).status).toBe(202);
+  });
+
   it("ends a mint queued behind a stuck one: the bound on pending holds for every place in the line", async () => {
     const h = build();
     h.chain.holdMints = true;
@@ -876,6 +938,25 @@ describe("a repeated mint request", () => {
     // No manifest, and no URLs issued on the strength of the old proof.
     expect(repeat.body).toEqual({ tokenId: "1" });
     expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+  });
+
+  it("answers as a repeat the same message and pickup value under another signature that verifies for the claimed account", async () => {
+    // A contract account: two different signatures validate, a third does not.
+    const good = new Set(["0x01", "0x02"]);
+    const h = build({}, { verifier: { verify: async ({ signature }) => good.has(signature) } });
+    const pickup = newPickup();
+    const res = await getChallenge(h, newSigner().address, pickup);
+    const message = res.body.message as string;
+    expect((await present(h.app, { message, signature: "0x01" }, pickup)).status).toBe(202);
+    expect((await present(h.app, { message, signature: "0x02" }, pickup)).status).toBe(202);
+    const bad = await present(h.app, { message, signature: "0x03" }, pickup);
+    expect(bad.status).toBe(401);
+    expect(bad.body.error).toBe("signature_invalid");
+    settle(h);
+    const answer = await present(h.app, { message, signature: "0x02" }, pickup);
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenId).toBe("1");
+    expect(h.chain.mintsSent()).toHaveLength(1);
   });
 
   it("never refuses a repeat as challenge_expired: the wait for a mint can outlast the challenge", async () => {

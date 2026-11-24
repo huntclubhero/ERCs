@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isAddressEqual, type Address, type Hex } from "viem";
 
 import type { ServerConfig } from "./config.js";
-import type { SignatureVerifier } from "./verifiers.js";
+import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassStore } from "./passStore.js";
 import { mintedTokenId, SendRefused, type MintChain } from "./mintChain.js";
@@ -61,10 +61,21 @@ const GAS_HEADROOM = { times: 3n, over: 2n };
 ///  higher fee than the last; past this the newest one is sent again.
 const MAX_CANCELLATIONS = 6;
 
-/// A pickup value carries at least 128 bits, which is 22 characters in the
-///  densest encoding a header carries. A shorter value cannot be one.
-const MIN_PICKUP_CHARS = 22;
-const MAX_PICKUP_CHARS = 512;
+/// A pickup value is at least 22 characters of the base64url alphabet (128
+///  bits). Anything shorter, or with any other character, is not one. The
+///  upper bound only keeps a header from being used as storage.
+const PICKUP_VALUE = /^[A-Za-z0-9_-]{22,512}$/;
+
+/// Check a signature for the claimed account. "unknown" is a check that
+///  could not be taken, which is no verdict: an error is never an answer.
+async function checkSignature(deps: MintDeps, address: Address, message: string, signature: Hex): Promise<"valid" | "invalid" | "unknown"> {
+  try {
+    return (await deps.verifier.verify({ address, message, signature })) ? "valid" : "invalid";
+  } catch (error) {
+    // Any other throw is a signature the verifier could not decode.
+    return error instanceof VerifierUnavailable ? "unknown" : "invalid";
+  }
+}
 
 const PENDING: Outcome = { status: 202, body: { pending: true } };
 
@@ -169,7 +180,7 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
   const nowMs = (deps.now ?? Date.now)();
 
   // "A mint request that carries no pickup value is refused in the same way."
-  if (input.pickup.length < MIN_PICKUP_CHARS || input.pickup.length > MAX_PICKUP_CHARS) {
+  if (!PICKUP_VALUE.test(input.pickup)) {
     return refusal(400, "invalid_request");
   }
   if (input.message.length > MAX_MESSAGE_CHARS) {
@@ -196,7 +207,9 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
   }
 
   const pickupHash = pickupHashOf(input.pickup);
+  const messageDigest = requestKey(input.message);
   const proofDigest = requestKey(input.message, input.signature);
+  let verified = false;
 
   let record = await store.get(parsed.nonce);
   if (!record) {
@@ -220,15 +233,13 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
     if (!isAddressEqual(issued.account, parsed.address)) {
       return refusal(400, "binding_mismatch");
     }
-    let signatureValid: boolean;
-    try {
-      signatureValid = await deps.verifier.verify({ address: parsed.address, message: input.message, signature: input.signature });
-    } catch {
-      signatureValid = false;
+    // A presentation that does not verify spends nothing, and a check that
+    // could not be taken leaves the proof as good as it was.
+    const signature = await checkSignature(deps, parsed.address, input.message, input.signature);
+    if (signature !== "valid") {
+      return signature === "invalid" ? refusal(401, "signature_invalid") : refusal(503, "read_failed");
     }
-    if (!signatureValid) {
-      return refusal(401, "signature_invalid");
-    }
+    verified = true;
 
     // Eligibility, by the server's own rule. Before the mint there is no
     // owner to read, so check (2) cannot decide this.
@@ -255,6 +266,7 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
     record = await store.commit({
       nonce: parsed.nonce,
       account: issued.account,
+      messageDigest,
       proofDigest,
       pickupHash,
       nowMs,
@@ -267,13 +279,22 @@ export async function mintRequest(input: { message: string; signature: Hex; pick
   }
 
   // Whoever committed, the record decides what this presentation is. The
-  // same nonce under another message or signature is a spent nonce. The same
-  // proof without the proof's pickup value is a copy, and gets nothing.
-  if (record.proofDigest !== proofDigest) {
+  // same nonce under another message is a spent nonce. The same message
+  // without the proof's pickup value is a copy, and gets nothing.
+  if (record.messageDigest !== messageDigest) {
     return refusal(401, "nonce_invalid");
   }
   if (record.pickupHash !== pickupHash) {
     return refusal(400, "invalid_request");
+  }
+  // A repeat may carry the same message and pickup value under another
+  // signature (a contract account's signer need not produce the same bytes
+  // twice), provided that signature verifies for the claimed account too.
+  if (record.proofDigest !== proofDigest && !verified) {
+    const signature = await checkSignature(deps, record.account, input.message, input.signature);
+    if (signature !== "valid") {
+      return signature === "invalid" ? refusal(401, "signature_invalid") : refusal(503, "read_failed");
+    }
   }
   return standing(record, deps, nowMs);
 }

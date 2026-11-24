@@ -64,7 +64,9 @@ export interface MintRecord {
   version: number;
   state: MintState;
   account: Address;
-  /// Digest of the message and signature first verified for this nonce.
+  /// Digest of the message verified for this nonce, and of that message with
+  ///  the signature first verified for it.
+  messageDigest: string;
   proofDigest: string;
   /// Hash of the proof's pickup value: the one sent with the challenge
   ///  request, or else the one the first presentation carried.
@@ -97,6 +99,7 @@ export interface MintRecord {
 export interface CommitInput {
   nonce: string;
   account: Address;
+  messageDigest: string;
   proofDigest: string;
   pickupHash: string;
   nowMs: number;
@@ -173,6 +176,7 @@ export function createMintStore(): MintStore {
         version: 1,
         state: "open",
         account,
+        messageDigest: input.messageDigest,
         proofDigest: input.proofDigest,
         pickupHash: input.pickupHash,
         createdAtMs: input.nowMs,

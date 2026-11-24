@@ -1,4 +1,7 @@
 import {
+  BaseError,
+  HttpRequestError,
+  TimeoutError,
   isAddressEqual,
   recoverMessageAddress,
   type Address,
@@ -20,8 +23,21 @@ import {
 ///  contract-account signature may be longer, so the length is left for the
 ///  verifier to judge. A verifier MAY throw on a signature it cannot decode;
 ///  `authorize` treats a throw as a signature that did not verify.
+///
+///  One throw is different: `VerifierUnavailable` says the check could not be
+///  taken at all (the chain read behind an ERC-1271 validation failed). That
+///  is no verdict on the signature. The mint endpoint, where the nonce is not
+///  yet spent at this point, answers it as `read_failed` and leaves the proof
+///  good.
 export interface SignatureVerifier {
   verify(input: { address: Address; message: string; signature: Hex }): Promise<boolean>;
+}
+
+export class VerifierUnavailable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VerifierUnavailable";
+  }
 }
 
 /// EOA-only verifier: recover the signer from an ERC-191 personal-signed
@@ -45,7 +61,15 @@ export function eoaSignatureVerifier(): SignatureVerifier {
 export function publicClientSignatureVerifier(client: PublicClient): SignatureVerifier {
   return {
     async verify({ address, message, signature }) {
-      return client.verifyMessage({ address, message, signature });
+      try {
+        return await client.verifyMessage({ address, message, signature });
+      } catch (error) {
+        // A request that never got an answer from the node is not a verdict.
+        if (error instanceof BaseError && error.walk((e) => e instanceof HttpRequestError || e instanceof TimeoutError)) {
+          throw new VerifierUnavailable("the signature check could not be taken");
+        }
+        throw error;
+      }
     },
   };
 }
