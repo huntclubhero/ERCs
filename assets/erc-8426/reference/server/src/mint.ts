@@ -173,11 +173,15 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
     return refusal(503, "read_failed");
   }
 
-  // "While a mint for the claimed account is pending and the rule admits no
-  // other, it MUST NOT issue a challenge": a challenge issued then leads to a
-  // second mint. Counted from the record, never from a balance.
+  // "While a mint for the account is pending it MUST NOT issue a challenge,
+  // whatever the rule admits, and MUST give the pending answer." Otherwise
+  // it applies the limit here too, counted from the record and never from a
+  // balance; the commit applies it again, and that is the check that counts.
+  if (names.pending) {
+    return { status: 202, body: names };
+  }
   if (records.filter(countsAsMint).length >= config.mintsPerAccount) {
-    return names.pending ? { status: 202, body: names } : refusal(409, "already_minted", names);
+    return refusal(409, "already_minted", names);
   }
 
   const nonce = generateSiweNonce();

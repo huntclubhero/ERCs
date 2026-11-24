@@ -514,12 +514,13 @@ export function createApp(deps: AppDeps): Express {
     };
     const mintChallengeUrl = `${config.baseUrl}/mint/challenge`;
     // Every answer of the two mint routes: never cached, a pending answer
-    // (202) and a failed read (503) say when to come back, and a 401 points
-    // at the mint challenge endpoint. A pending answer that says `delayed`
-    // carries a `Retry-After` that reflects the longer wait.
+    // (202), an `already_minted` that says `pending` (409) and a failed read
+    // (503) say when to come back, and a 401 points at the mint challenge
+    // endpoint. A pending answer that says `delayed` carries a `Retry-After`
+    // that reflects the longer wait.
     const answer = (res: Response, outcome: Outcome): void => {
       res.setHeader("Cache-Control", "no-store");
-      if (outcome.status === 202) {
+      if (outcome.status === 202 || outcome.body.pending === true) {
         res.set("Retry-After", outcome.body.delayed === true ? "60" : "5");
       }
       refuse(res, outcome.status, outcome.status === 401 ? { ...outcome.body, challenge: mintChallengeUrl } : outcome.body);

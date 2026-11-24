@@ -400,7 +400,27 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
     const second = await present(h.app, proofB, pickupB);
     expect(second.status).toBe(409);
     expect(second.body).toEqual({ error: "already_minted", tokenIds: [], pending: true });
+    // A mint for the account is pending, so the refusal says when to ask the
+    // mint challenge endpoint again.
+    expect(second.headers["retry-after"]).toBe("5");
+    expect((await present(h.app, proofB, pickupB)).headers["retry-after"]).toBe("5");
     expect(h.chain.mintsSent()).toHaveLength(1);
+  });
+
+  it("issues no challenge while a mint for the account is pending, whatever the rule admits, and gives the pending answer", async () => {
+    const h = build({ mintsPerAccount: 2 });
+    const { signer, again } = await begin(h);
+    const res = await getChallenge(h, signer.address);
+    expect(res.status).toBe(202);
+    expect(res.headers["retry-after"]).toBeDefined();
+    expect(res.body).toEqual({ pending: true, tokenIds: [] });
+    // Once the mint is decided the rule admits a second, and a challenge is
+    // issued beside the token minted.
+    settle(h);
+    expect((await again()).status).toBe(200);
+    const next = await getChallenge(h, signer.address);
+    expect(next.status).toBe(200);
+    expect(next.body.tokenIds).toEqual(["1"]);
   });
 
   it("does not count a token the account was sent by someone else", async () => {
