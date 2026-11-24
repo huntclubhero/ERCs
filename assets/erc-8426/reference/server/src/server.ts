@@ -1,7 +1,7 @@
 import { createPublicClient, http, getAddress, isAddressEqual, parseGwei, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
-import { defaultConfig, type ManifestMode } from "./config.js";
+import { defaultConfig, mintPendingBoundSeconds, type ManifestMode } from "./config.js";
 import { createNonceStore } from "./nonceStore.js";
 import { publicClientSignatureVerifier, type SignatureVerifier } from "./verifiers.js";
 import { publicClientBalanceReader, publicClientChainReader, type ChainReader } from "./chainReader.js";
@@ -78,7 +78,9 @@ function main(): void {
 
   // Pending ends within the documented time only if something carries the
   // minter's line forward when no holder asks: a mint that does not land is
-  // cancelled, and its outcome is taken from the chain, on this timer.
+  // cancelled, and its outcome is taken from the chain, on this timer. Its
+  // interval plus one block is less than `mintFirstCancellationSeconds`,
+  // which the documented time assumes (config.ts).
   if (mint) {
     const mintDeps = { config, verifier, chain, passStore, mintChain: mint.chain, mintStore: mint.store, eligible: mint.eligible };
     setInterval(() => void advanceLine(mintDeps).catch(() => undefined), 15_000);
@@ -93,6 +95,10 @@ function main(): void {
   app.listen(port, () => {
     console.log(`wallet-pass reference server listening on :${port}`);
     console.log(`  domain=${config.domain} chainId=${config.chainId} manifestMode=${config.manifestMode}`);
+    if (mint) {
+      // The documented time within which pending ends (config.ts).
+      console.log(`  mint: pending ends within ${mintPendingBoundSeconds(config)} s (depth ${config.mintDepthBlocks} blocks, fee ceiling ${config.mintFeeCeilingGwei} gwei)`);
+    }
   });
 }
 

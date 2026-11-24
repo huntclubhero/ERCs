@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { isAddressEqual, type Address, type Hex } from "viem";
 
-import type { ServerConfig } from "./config.js";
+import { mintPendingBoundSeconds, MAX_CANCELLATIONS, type ServerConfig } from "./config.js";
 import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
 import type { PassManifest, PassStore } from "./passStore.js";
-import { MAX_CANCELLATIONS, mintedTokenIds, SendRefused, sendWasAnswered, type Fees, type MintChain } from "./mintChain.js";
+import { mintedTokenIds, SendRefused, sendWasAnswered, type Fees, type MintChain } from "./mintChain.js";
 import { mintsCountedIn, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
 import { actionUrn, assetType } from "./caip.js";
@@ -35,9 +35,10 @@ import { requestKey, type Outcome } from "./repeatStore.js";
 ///
 ///  One rule runs through all of it: an error is never an answer. A read
 ///  that throws, from the chain or from the store, concludes nothing; after
-///  the commit the holder keeps the pending answer. Only a node that does not
-///  answer, one of the three stated conditions of the documented time (see
-///  `mintCancelAfterSeconds`), makes that answer say `delayed`.
+///  the commit the holder keeps the pending answer. Only a stated condition of
+///  the documented time that does not hold (see `mintPendingBoundSeconds` in
+///  config.ts: a node that does not answer, a chain that includes nothing,
+///  a fee above the ceiling) makes that answer say `delayed`.
 export interface MintDeps {
   config: ServerConfig;
   verifier: SignatureVerifier;
@@ -107,10 +108,11 @@ async function checkSignature(deps: MintDeps, address: Address, message: string,
 }
 
 /// The pending answer. `delayed` says that a stated condition of the
-///  documented time does not hold at the moment (a node does not answer, or
-///  the chain has not included a transaction at the fee ceiling: the chain
-///  includes no transactions or the fee is above the ceiling), and nothing
-///  else: the holder is still told pending, with a longer `Retry-After`, and
+///  documented time does not hold at the moment (a node does not answer; the
+///  chain has not included a transaction at the fee ceiling, so it includes
+///  no transactions or the fee is above the ceiling; or pending has outlived
+///  the documented time while the chain answers, which only those can
+///  cause), and nothing else: the holder is still told pending, with a longer `Retry-After`, and
 ///  never `not_minted` or a new challenge.
 function pending(delayed = false): Outcome {
   return { status: 202, body: delayed ? { pending: true, delayed: true } : { pending: true } };
@@ -186,8 +188,21 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   // whatever the rule admits, and MUST give the pending answer." Otherwise
   // it applies the limit here too, counted from the record and never from a
   // balance; the commit applies it again, and that is the check that counts.
+  // The pending answer carries `delayed` while a stated condition does not
+  // hold: as the line last found it for any of the account's pending mints
+  // (each step writes its verdict on the record), past the documented time,
+  // or where this endpoint's own read of the head gets no answer.
   if (names.pending) {
-    return { status: 202, body: names };
+    const open = records.filter((record) => record.state === "open");
+    let delayed = open.some((record) => record.verdict?.delayed === true || pastDocumentedTime(record, config, now()));
+    if (!delayed) {
+      try {
+        await deps.mintChain.head();
+      } catch {
+        delayed = true;
+      }
+    }
+    return { status: 202, body: delayed ? { pending: true, delayed: true, tokenIds: names.tokenIds } : names };
   }
   if (mintsCountedIn(records) >= config.mintsPerAccount) {
     return refusal(409, "already_minted", names);
@@ -566,14 +581,39 @@ export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolea
     if (upTo !== undefined && record.txNonce! > upTo) {
       break;
     }
+    let verdict: Verdict;
     try {
-      delayed = (await advance(record, deps, nowMs)) || delayed;
+      verdict = await advance(record, deps, nowMs);
     } catch (error) {
       // Still pending. The next request or the next tick tries again.
-      delayed = error instanceof NodeUnanswered || delayed;
+      verdict = { delayed: error instanceof NodeUnanswered };
     }
+    delayed = verdict.delayed || delayed;
+    await writeVerdict(deps, record, { delayed, unpaid: verdict.unpaid ?? record.verdict?.unpaid }, nowMs);
   }
   return delayed;
+}
+
+/// Put the line's verdict for a record on the record, with its time, where it
+///  changed and the record is still pending, so that the mint challenge
+///  endpoint, which never moves the line, gives the same pending answer the
+///  mint endpoint gives. A write that fails or finds the record moved is
+///  left: the next step writes it again.
+async function writeVerdict(deps: MintDeps, record: MintRecord, verdict: { delayed: boolean; unpaid?: true }, nowMs: number): Promise<void> {
+  // A record with no verdict on it is one the line found not delayed.
+  if ((record.verdict?.delayed ?? false) === verdict.delayed && record.verdict?.unpaid === verdict.unpaid) {
+    return;
+  }
+  try {
+    const fresh = await deps.mintStore.get(record.nonce);
+    if (fresh?.state === "open") {
+      await deps.mintStore.update(fresh.nonce, fresh.version, {
+        verdict: verdict.unpaid ? { delayed: verdict.delayed, unpaid: true, atMs: nowMs } : { delayed: verdict.delayed, atMs: nowMs },
+      });
+    }
+  } catch {
+    // A store is no stated condition, and nothing is concluded here.
+  }
 }
 
 /// One step for one pending record: ask the chain, write down an outcome it
@@ -581,8 +621,8 @@ export async function advanceLine(deps: MintDeps, upTo?: bigint): Promise<boolea
 ///  conditional on the record being as it was read: when the store answers
 ///  that it wrote nothing, somebody else moved the record, and this step ends
 ///  there. It is never repeated in a loop; the caller answers with where the
-///  mint stands. Returns whether the record is delayed.
-async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promise<boolean> {
+///  mint stands. Returns the record's verdict.
+async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promise<Verdict> {
   // The record names the account its mint is sent from. A record of another
   // minter account is not on this line, and nothing is concluded about it.
   if (!isAddressEqual(record.minter!, deps.mintChain.minter)) {
@@ -598,6 +638,11 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
     }
   }
   const said = await node(() => chainSays(record, deps, others));
+  // The chain answered. Pending that has outlived the documented time while
+  // the chain answers can only mean a stated condition does not hold, unless
+  // the time ran out on a minter that could not pay (no condition, and no
+  // `delayed`: the time is the server's to keep).
+  const late = pastDocumentedTime(record, deps.config, nowMs);
   switch (said.outcome) {
     case "minted":
       await deps.mintStore.update(
@@ -607,15 +652,30 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number): Promi
           ? { state: "minted", tokenId: said.tokenIds[0], mintBlock: said.block, decidedAtMs: nowMs }
           : { state: "minted_several", tokenIds: said.tokenIds, mintBlock: said.block, decidedAtMs: nowMs },
       );
-      return false;
+      return { delayed: false };
     case "not_minted":
       await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" });
-      return false;
+      return { delayed: false };
     case "not_deep_yet":
-      return false;
+      return { delayed: late };
     case "nothing_mined":
-      return sendNext(record, deps, nowMs);
+      return sendNext(record, deps, nowMs, late);
   }
+}
+
+/// What one step found for one pending record. `delayed`: a stated condition
+///  of the documented time does not hold for it right now. `unpaid`: the node
+///  refused its send for lack of funds, so a documented time that runs out
+///  on it ran out on the server, and says nothing of a stated condition.
+interface Verdict {
+  delayed: boolean;
+  unpaid?: true;
+}
+
+/// Whether pending has outlived the documented time (`mintPendingBoundSeconds`)
+///  for a record whose time did not run out on a minter that could not pay.
+function pastDocumentedTime(record: MintRecord, config: ServerConfig, nowMs: number): boolean {
+  return nowMs - record.createdAtMs > mintPendingBoundSeconds(config) * 1000 && record.verdict?.unpaid !== true;
 }
 
 /// What the chain says became of a record's place in the minter's line.
@@ -697,16 +757,17 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
 }
 
 /// What to send next for a record whose place is not consumed: the mint
-///  itself, or, once the documented time has passed since the record was
-///  written, a cancellation, and another at a higher fee each time it passes
-///  again. Returns whether the record is delayed.
-async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Promise<boolean> {
+///  itself, or, `mintFirstCancellationSeconds` after the record was written,
+///  a cancellation, and another at a higher fee each time that passes again.
+///  `late` says pending has outlived the documented time. Returns the
+///  record's verdict.
+async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number, late: boolean): Promise<Verdict> {
   const { config, mintChain: chain, mintStore: store } = deps;
   const txNonce = record.txNonce!;
   const cancelled = record.sent.filter((s) => s.kind === "cancel").length;
-  // The documented time runs from when the record was written, whatever the
-  // node did with what was handed to it: pending starts there.
-  const periods = Math.floor((nowMs - record.createdAtMs) / (config.mintCancelAfterSeconds * 1000));
+  // The time runs from when the record was written, whatever the node did
+  // with what was handed to it: pending starts there.
+  const periods = Math.floor((nowMs - record.createdAtMs) / (config.mintFirstCancellationSeconds * 1000));
   const due = Math.min(MAX_CANCELLATIONS, periods);
   let next: SentTransaction | undefined;
   if (cancelled < due) {
@@ -722,7 +783,7 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
     // transaction nonce, a replacement or a cancellation included, each
     // before it is sent."
     if (!(await store.update(record.nonce, record.version, { sent: [...record.sent, next] }))) {
-      return false;
+      return { delayed: late };
     }
   }
   // Hand over the newest thing on record: what was just signed, or, since a
@@ -730,7 +791,7 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
   // was signed before, at the same transaction nonce.
   const newest = next ?? record.sent[record.sent.length - 1];
   if (!newest) {
-    return false;
+    return { delayed: late };
   }
   try {
     await chain.send(newest.raw);
@@ -739,27 +800,32 @@ async function sendNext(record: MintRecord, deps: MintDeps, nowMs: number): Prom
     // not a sent mint, and an empty minter is no stated condition: no
     // `delayed`. The record keeps what was signed, the time keeps running,
     // and what is newest on record goes out at this nonce once the minter
-    // can pay: the mint, or past the documented time a cancellation.
-    // One refusal is a stated condition: the last cancellation offers the fee
-    // ceiling, and a node that refuses it for a fee below the base fee says
-    // the fee is above the ceiling.
+    // can pay: the mint, or once its time has come a cancellation.
+    // Past the documented time that is no reason to say `delayed` either:
+    // the record is marked `unpaid`, and the time it ran out on is the
+    // server's. One refusal is a stated condition: the last cancellation
+    // offers the fee ceiling, and a node that refuses it for a fee below the
+    // base fee says the fee is above the ceiling.
     if (error instanceof SendRefused) {
-      return error.fee && newest.kind === "cancel" && cancelled + (next ? 1 : 0) === MAX_CANCELLATIONS;
+      if (!error.fee) {
+        return { delayed: false, unpaid: true };
+      }
+      return { delayed: late || (newest.kind === "cancel" && cancelled + (next ? 1 : 0) === MAX_CANCELLATIONS) };
     }
     // A node that answered it holds or has mined something at this nonce
     // ("nonce too low", "replacement transaction underpriced", "already
     // known") answered: no stated condition. The chain says what consumed the
     // nonce at the next step.
     if (sendWasAnswered(error)) {
-      return false;
+      return { delayed: late };
     }
     // Otherwise the node did not answer: a stated condition.
-    return true;
+    return { delayed: true };
   }
   // The last cancellation offers the fee ceiling. If it has been on its way
   // for a whole period and the place is still not consumed, the fee is above
   // the ceiling or the chain is not including transactions.
-  return !next && cancelled === MAX_CANCELLATIONS && periods > MAX_CANCELLATIONS;
+  return { delayed: late || (!next && cancelled === MAX_CANCELLATIONS && periods > MAX_CANCELLATIONS) };
 }
 
 /// The highest fee and the highest tip signed among these transactions, or

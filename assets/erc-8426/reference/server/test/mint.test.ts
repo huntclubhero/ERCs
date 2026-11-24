@@ -5,7 +5,7 @@ import type { Express } from "express";
 import type { Address } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 
-import { defaultConfig, type ServerConfig } from "../src/config.js";
+import { defaultConfig, MAX_CANCELLATIONS, mintPendingBoundSeconds, type ServerConfig } from "../src/config.js";
 import { createNonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
@@ -88,6 +88,10 @@ async function begin(h: H, signer: PrivateKeyAccount = newSigner()) {
 const settle = (h: H) => h.chain.mine(1 + DEPTH);
 
 const seconds = (n: number) => n * 1000;
+
+/// The documented time within which pending ends, in seconds, as the server
+///  states it.
+const documentedTime = (config: ServerConfig): number => mintPendingBoundSeconds(config);
 
 describe("the mint challenge (First issuance at mint)", () => {
   it("issues a mint challenge shaped like the specification's example", async () => {
@@ -423,6 +427,34 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
     expect(next.body.tokenIds).toEqual(["1"]);
   });
 
+  it("gives the pending answer with delayed at the mint challenge endpoint while a stated condition does not hold, as the mint endpoint does", async () => {
+    // The node does not answer.
+    const h = build();
+    const { signer, again } = await begin(h);
+    h.chain.failReads(true);
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    const atChallenge = await getChallenge(h, signer.address);
+    expect([atChallenge.status, atChallenge.body]).toEqual([202, { pending: true, delayed: true, tokenIds: [] }]);
+    expect(atChallenge.headers["retry-after"]).toBe("60");
+    // It answers again, the line moves on, and neither says delayed.
+    h.chain.failReads(false);
+    expect((await again()).body).toEqual({ pending: true });
+    expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, tokenIds: [] });
+  });
+
+  it("gives the delayed verdict of the line at the mint challenge endpoint while the node answers: the last cancellation is not included a period after it was signed", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    h.chain.holdCancels = true;
+    const { signer, again } = await begin(h);
+    for (let period = 1; period <= 7; period += 1) {
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
+      await again();
+    }
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, delayed: true, tokenIds: [] });
+  });
+
   it("does not count a token the account was sent by someone else", async () => {
     const h = build();
     const signer = newSigner();
@@ -702,7 +734,7 @@ describe("the chain decides the outcome", () => {
     const h = build();
     h.chain.holdMints = true;
     const { again } = await begin(h);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds + 1));
     expect((await again()).status).toBe(202);
     // The record now says a cancellation went out after the mint.
     expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint", "cancel"]);
@@ -762,7 +794,7 @@ describe("the chain decides the outcome", () => {
     settle(h);
     // The mint is in and deep enough, and the node cannot be asked about it.
     h.chain.failReceipts = true;
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 3));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds * 3));
     const unknown = await again();
     expect(unknown.status).toBe(202);
     expect(unknown.body).toEqual({ pending: true, delayed: true });
@@ -929,8 +961,8 @@ describe("pending, and how it ends", () => {
     const h = build();
     h.chain.holdMints = true;
     const { signer, again } = await begin(h);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
-    // The documented time has passed: this request sends the cancellation.
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds + 1));
+    // The time of the first cancellation has come: this request sends it.
     expect((await again()).status).toBe(202);
     h.chain.mine();
     // Consumed, not yet decided: a reorganization can still exchange the
@@ -950,7 +982,7 @@ describe("pending, and how it ends", () => {
     const h = build();
     h.chain.holdMints = true;
     const { again } = await begin(h);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds + 1));
     expect((await again()).status).toBe(202);
     h.chain.mine();
     // The cancellation is mined, one block deep. Not decided: still pending.
@@ -969,15 +1001,73 @@ describe("pending, and how it ends", () => {
     h.chain.holdCancels = true;
     const { again } = await begin(h);
     for (let period = 1; period <= 6; period += 1) {
-      h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
       expect((await again()).body).toEqual({ pending: true });
     }
     const cancels = h.chain.sends.filter((tx) => tx.kind === "cancel");
     expect(cancels.map((tx) => tx.attempt)).toEqual([0, 1, 2, 3, 4, 5]);
     // A seventh period: nothing higher is left to offer.
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
     expect((await again()).body).toEqual({ pending: true, delayed: true });
     expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
+  });
+
+  it("states the documented time as a number: (MAX_CANCELLATIONS + 1) x mintFirstCancellationSeconds + mintDepthBlocks x mintBlockSeconds, 984 seconds by default", () => {
+    const config = defaultConfig();
+    expect(MAX_CANCELLATIONS).toBe(6);
+    expect(mintPendingBoundSeconds(config)).toBe((MAX_CANCELLATIONS + 1) * config.mintFirstCancellationSeconds + config.mintDepthBlocks * config.mintBlockSeconds);
+    expect(mintPendingBoundSeconds(config)).toBe(984);
+  });
+
+  it("says delayed once pending outlives the documented time, which only a stated condition can make it do: here the chain stops making blocks", async () => {
+    const h = build({ mintDepthBlocks: 12 });
+    const { again } = await begin(h);
+    // The mint is included, and then no block follows it.
+    h.chain.mine(1);
+    h.clock.advance(seconds(documentedTime(h.config) - 1));
+    expect((await again()).body).toEqual({ pending: true });
+    h.clock.advance(seconds(2));
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+  });
+
+  it("ends within the documented time in the worst case the stated conditions allow: every cancellation but the last is not included", async () => {
+    const h = build({ mintDepthBlocks: 12 });
+    h.chain.holdMints = true;
+    h.chain.holdCancels = true;
+    const { again } = await begin(h);
+    const startMs = h.clock.now();
+    const block = seconds(h.config.mintBlockSeconds);
+    let res = await again();
+    // A block every mintBlockSeconds, and a poll at every block. The last
+    // cancellation, at the fee ceiling, is included in the next block.
+    while (res.status === 202 && h.clock.now() - startMs <= seconds(documentedTime(h.config) + 60)) {
+      if (h.chain.sends.filter((tx) => tx.kind === "cancel").length === 6) {
+        h.chain.release();
+      }
+      h.chain.mine(1);
+      h.clock.advance(block);
+      res = await again();
+      // Never pending past the documented time unless it says delayed.
+      if (res.status === 202 && h.clock.now() - startMs > seconds(documentedTime(h.config))) {
+        expect(res.body.delayed).toBe(true);
+      }
+    }
+    expect([res.status, res.body]).toEqual([409, { error: "not_minted" }]);
+    expect(h.clock.now() - startMs <= seconds(documentedTime(h.config))).toBe(true);
+  });
+
+  it("is not pending past the documented time unless it says delayed, with every stated condition holding, from a mint included at once", async () => {
+    const h = build({ mintDepthBlocks: 12 });
+    const { again } = await begin(h);
+    const startMs = h.clock.now();
+    let res = await again();
+    while (res.status === 202) {
+      h.chain.mine(1);
+      h.clock.advance(seconds(12));
+      res = await again();
+      expect(res.status === 202 && h.clock.now() - startMs > seconds(documentedTime(h.config)) && res.body.delayed !== true).toBe(false);
+    }
+    expect(res.status).toBe(200);
   });
 
   it("records the fees each transaction was signed with, and asks every cancellation to outbid the highest of them at its nonce", async () => {
@@ -987,7 +1077,7 @@ describe("pending, and how it ends", () => {
     const { again } = await begin(h);
     const [record] = await h.store.all();
     expect(record!.sent[0]!.fees).toEqual(h.chain.feesOffered);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
     await again();
     expect(h.chain.cancelFloors).toEqual([h.chain.feesOffered]);
   });
@@ -999,12 +1089,12 @@ describe("pending, and how it ends", () => {
     // The base fee rises: every send now offers less than it asks.
     h.chain.refuseFees = true;
     for (let period = 1; period < 6; period += 1) {
-      h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
       expect((await again()).body).toEqual({ pending: true });
     }
     // The sixth cancellation offers the fee ceiling itself, and is refused:
     // the fee is above the ceiling, a stated condition.
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
     expect((await again()).body).toEqual({ pending: true, delayed: true });
     expect((await h.store.all())[0]?.sent.filter((sent) => sent.kind === "cancel")).toHaveLength(6);
     h.chain.refuseFees = false;
@@ -1076,7 +1166,7 @@ describe("pending, and how it ends", () => {
     h.chain.mine(DEPTH);
     h.chain.failLogs = true;
     for (let round = 0; round < 3; round += 1) {
-      h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds + 1));
       expect((await again()).body).toEqual({ pending: true, delayed: true });
     }
     // No error was read as "no mint", and nothing was sent at the used place.
@@ -1113,8 +1203,9 @@ describe("pending, and how it ends", () => {
     h.chain.mine(5);
     // Nothing can land at the second place while the first is not consumed.
     expect((await queued.again()).status).toBe(202);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds - 59));
-    // The stuck mint is past the documented time; the queued one is not.
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds - 59));
+    // The stuck mint is past the time of its first cancellation; the queued
+    // one is not.
     // Asking about the queued mint is what cancels the one ahead of it.
     expect((await queued.again()).status).toBe(202);
     settle(h);
@@ -1137,9 +1228,9 @@ describe("pending, and how it ends", () => {
     // Nothing reached a node. The signed mint is on record, unsent.
     expect(h.chain.sends).toHaveLength(0);
     expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint"]);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds / 2));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds / 2));
     expect((await again()).body).toEqual({ pending: true });
-    // The minter is funded again, inside the documented time: the very bytes
+    // The minter is funded again, before the first cancellation: the very bytes
     // on record go out, at the transaction nonce on the record.
     h.chain.refuseSends = false;
     expect((await again()).body).toEqual({ pending: true });
@@ -1156,7 +1247,7 @@ describe("pending, and how it ends", () => {
     const h = build();
     h.chain.refuseSends = true;
     const { signer, again } = await begin(h);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 10));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds * 10));
     // Long past the documented time. Signed bytes for the nonce are still
     // unconsumed: never not_minted, never delayed, and the mint still counts.
     for (let i = 0; i < 3; i += 1) {
@@ -1164,7 +1255,7 @@ describe("pending, and how it ends", () => {
     }
     expect((await getChallenge(h, signer.address)).status).toBe(202);
     expect(h.chain.sends).toHaveLength(0);
-    // The minter can pay again. The documented time has passed, so what goes
+    // The minter can pay again. Its cancellations are due, so what goes
     // out at the recorded nonce is a cancellation, not the mint.
     h.chain.refuseSends = false;
     expect((await again()).body).toEqual({ pending: true });
@@ -1182,7 +1273,7 @@ describe("pending, and how it ends", () => {
     const h = build();
     h.chain.holdMints = true;
     await begin(h);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds + 1));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds + 1));
     await advanceLine(h.deps);
     settle(h);
     await advanceLine(h.deps);
@@ -1598,7 +1689,7 @@ describe("what an independent review found", () => {
     h.chain.useMinterNonce(1);
     // Consumed, and not yet the stated depth deep: still pending.
     expect((await again()).status).toBe(202);
-    h.clock.advance(seconds(h.config.mintCancelAfterSeconds * 3));
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds * 3));
     h.chain.mine(DEPTH);
     const answer = await again();
     expect(answer.status).toBe(409);

@@ -13,7 +13,7 @@ import {
 } from "viem";
 
 import { isRevert } from "./chainReader.js";
-import { defaultConfig } from "./config.js";
+import { defaultConfig, MAX_CANCELLATIONS } from "./config.js";
 
 /// The chain as the mint endpoint sees it (First issuance at mint).
 ///
@@ -117,8 +117,8 @@ export interface MintFound {
 ///  example because the minter cannot pay for it. Nothing was sent, but that
 ///  node has seen the signed bytes and may pass them on, so the mint stays
 ///  pending and its documented time runs: once the minter can send, what is
-///  on record at that transaction nonce goes out (the mint, or past the
-///  documented time a cancellation). An empty minter is not a stated
+///  on record at that transaction nonce goes out (the mint, or once its time
+///  has come a cancellation). An empty minter is not a stated
 ///  condition of the documented time; the issuer keeps its minter funded.
 ///  `fee` says the node refused it for offering less than the block's base
 ///  fee: where what was refused already offers the fee ceiling, the fee is
@@ -160,9 +160,8 @@ export function sendWasAnswered(error: unknown): boolean {
   return error instanceof SendAnswered || ANSWERED.test(nodeSaid(error));
 }
 
-/// Most cancellations ever signed for one transaction nonce. Each offers a
-///  higher fee than the last, and the last offers the fee ceiling itself.
-export const MAX_CANCELLATIONS = 6;
+/// Most cancellations ever signed for one transaction nonce (config.ts).
+export { MAX_CANCELLATIONS };
 
 /// topic0 of ERC-721 `Transfer(address,address,uint256)`.
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";

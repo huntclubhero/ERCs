@@ -95,35 +95,20 @@ export interface ServerConfig {
   ///  the issuer pays.
   mintGasCeiling: number;
 
-  /// The documented time within which pending ends. It runs from when the
-  ///  record of the mint is written. A mint whose transaction nonce is not
-  ///  consumed this long after that has the nonce used up by a cancellation,
-  ///  sent again at a higher fee each time this many seconds pass (at most
-  ///  six, the last at `mintFeeCeilingGwei`). Pending then ends once the
-  ///  cancellation (or the mint, whichever the chain takes) is
-  ///  `mintDepthBlocks` deep.
-  ///
-  ///  The time holds while these three conditions do, which this server does
-  ///  not control, and the pending answer carries `delayed: true` while one of
-  ///  them does not, and for no other reason:
-  ///   - a node answers (a read or a send that gets no answer is never read as
-  ///     one);
-  ///   - the chain includes transactions;
-  ///   - the fee stays under `mintFeeCeilingGwei` (a last cancellation, at the
-  ///     ceiling, that the node refuses for a fee below the base fee, or that
-  ///     is still not included a whole period after it was signed).
-  ///  Everything else is the server's to keep, and is no condition: the
-  ///  minter can pay (a send the node refuses for lack of funds is not sent,
-  ///  the time runs all the same, and once the minter can pay the mint, or
-  ///  past this time a cancellation, goes out at the recorded nonce); the
-  ///  store takes writes; and something carries the line forward (each request
-  ///  does, and server.ts runs a timer). A mint whose transaction nonce was
-  ///  consumed by a transaction this server did not record ends without an
-  ///  operator: once that is `mintDepthBlocks` deep, the Contract's logs, from
-  ///  `mintDepthBlocks` below the block the record names, decide. Only a mint
-  ///  to the account sent by the minter at that nonce, and on no other
-  ///  request's record, is this request's; none: not minted.
-  mintCancelAfterSeconds: number;
+  /// When the first cancellation goes out: this many seconds after the record
+  ///  of the mint is written, a mint whose transaction nonce is not consumed
+  ///  has the nonce used up by a cancellation, and another goes out each time
+  ///  this many seconds pass again, each at a higher fee, at most
+  ///  `MAX_CANCELLATIONS` (six), the last at `mintFeeCeilingGwei`. This is
+  ///  not the documented time: pending ends only once the cancellation (or
+  ///  the mint, whichever the chain takes) is `mintDepthBlocks` deep. The
+  ///  documented time is `mintPendingBoundSeconds` below.
+  mintFirstCancellationSeconds: number;
+
+  /// The time one block takes on the configured chain, in seconds (12 on
+  ///  Ethereum mainnet, chain id 1). It turns the stated depth into time in
+  ///  `mintPendingBoundSeconds`.
+  mintBlockSeconds: number;
 
   /// The fee ceiling, a number stated in gwei per gas: no transaction at a
   ///  mint's transaction nonce offers more, and the last cancellation offers
@@ -168,7 +153,8 @@ export function defaultConfig(overrides: Partial<ServerConfig> = {}): ServerConf
     mintUri: "https://issuer.example/wallet-pass/mint",
     mintsPerAccount: 1,
     mintDepthBlocks: 12,
-    mintCancelAfterSeconds: 120,
+    mintFirstCancellationSeconds: 120,
+    mintBlockSeconds: 12,
     mintGasCeiling: 500_000,
     mintFeeCeilingGwei: 200,
     mintRepeatWindowSeconds: 600,
@@ -182,4 +168,56 @@ export function defaultConfig(overrides: Partial<ServerConfig> = {}): ServerConf
     }
   }
   return base;
+}
+
+/// Most cancellations ever signed for one transaction nonce. Each offers a
+///  higher fee than the last, and the last offers the fee ceiling itself.
+export const MAX_CANCELLATIONS = 6;
+
+/// The documented time within which pending ends, in seconds, counted from
+///  when the record of the mint is written:
+///
+///    (MAX_CANCELLATIONS + 1) x mintFirstCancellationSeconds
+///      + mintDepthBlocks x mintBlockSeconds
+///
+///  With this configuration's defaults that is 7 x 120 + 12 x 12 = 984
+///  seconds. Why it holds, by the code's own path: the last cancellation, at
+///  the fee ceiling, is due 6 x mintFirstCancellationSeconds after the record
+///  is written and goes out at the next step of the line (a request, or the
+///  timer in server.ts, every 15 seconds). One more period after it falls due,
+///  the transaction nonce is consumed, or the answer says `delayed` (the fee
+///  is above the ceiling, or the chain is not including transactions). Once
+///  consumed, whatever consumed it is `mintDepthBlocks` deep within that
+///  many blocks, and the next request or step decides the outcome.
+///
+///  It holds while these three conditions do, which this server does not
+///  control, and the pending answer carries `delayed: true` while one of
+///  them does not, and for no other reason:
+///   - a node answers (a read or a send that gets no answer is never read as
+///     one; a send the node answers, "nonce too low" for example, is an
+///     answer);
+///   - the chain includes transactions: a block at least every
+///     `mintBlockSeconds`, and a transaction at the fee ceiling in the block
+///     after it is sent;
+///   - the fee stays under `mintFeeCeilingGwei` (a last cancellation, at the
+///     ceiling, that the node refuses for a fee below the base fee, or that
+///     is still not included a whole period after it fell due).
+///  Pending that outlives this number while the chain is read can only mean
+///  that one of them does not hold, so such an answer says `delayed` too.
+///
+///  Everything else is the server's to keep, and is no condition: the
+///  minter can pay (a send the node refuses for lack of funds is not sent,
+///  the time runs all the same, nothing says `delayed` for it, and once the
+///  minter can pay the mint, or past its time a cancellation, goes out at the
+///  recorded nonce); the store takes writes; and something carries the line
+///  forward (each request does, and server.ts runs a timer whose interval
+///  plus one block is less than `mintFirstCancellationSeconds`). A mint whose
+///  transaction nonce was consumed by a transaction this server did not
+///  record ends without an operator: once that is `mintDepthBlocks` deep,
+///  the Contract's logs, from `mintDepthBlocks` below the block the record
+///  names, decide. Only a mint to the account sent by the minter at that
+///  nonce, and on no other request's record, is this request's; none: not
+///  minted.
+export function mintPendingBoundSeconds(config: ServerConfig): number {
+  return (MAX_CANCELLATIONS + 1) * config.mintFirstCancellationSeconds + config.mintDepthBlocks * config.mintBlockSeconds;
 }

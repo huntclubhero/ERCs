@@ -94,8 +94,9 @@ export interface MintRecord {
   /// Hash of the proof's pickup value: the one sent with the challenge
   ///  request, or else the one the first presentation carried.
   pickupHash: string;
-  /// When the record was written: the mint is pending from here, and the
-  ///  documented time before a cancellation is counted from here.
+  /// When the record was written: the mint is pending from here, and both
+  ///  the time before its first cancellation and the documented time within
+  ///  which pending ends are counted from here.
   createdAtMs: number;
   /// The account the mint is sent from and the transaction nonce it is sent
   ///  at. Absent only where nothing is ever sent.
@@ -116,6 +117,11 @@ export interface MintRecord {
   /// When the outcome was decided as minted. The repeat window runs from
   ///  here.
   decidedAtMs?: number;
+  /// The last verdict of the line on this pending record, and when it was
+  ///  found: whether a stated condition of the documented time did not hold
+  ///  (`delayed`), and whether a send at its nonce was refused for lack of
+  ///  funds (`unpaid`). Written by mint.ts only where it changed.
+  verdict?: { delayed: boolean; unpaid?: true; atMs: number };
   /// An acquisition URL the first answer that carried the manifest carried.
   ///  A repeat receives the manifest again only while it is still current.
   manifestUrl?: string;
