@@ -81,7 +81,12 @@ export interface MintChain {
   ///  it; each one offers a higher fee than the last. `floor` is the highest
   ///  fee and tip the record says were signed at this nonce: the
   ///  cancellation offers at least 110% of each (what a node asks of a
-  ///  replacement), and never more than the fee ceiling. Sends nothing.
+  ///  replacement), and never more than the fee ceiling; every one but the
+  ///  last, like the mint, never more than ten elevenths of it, so the last,
+  ///  at the ceiling, outbids all of them. Where a floor is already at that
+  ///  cap, a cancellation before the last cannot outbid it and the node
+  ///  answers "replacement transaction underpriced"; the last still can.
+  ///  Sends nothing.
   signCancel(txNonce: bigint, attempt: number, floor?: Fees): Promise<SignedTransaction>;
   /// The outcome at this transaction nonce is decided: nothing kept for it
   ///  (the fees signed there) is needed any more. Optional.
@@ -248,10 +253,12 @@ const MINT_ABI = [
 ///  nonce (from the record, and from what this process signed), so that it
 ///  outbids what it replaces even after the base fee falls. No transaction
 ///  ever offers more per gas than `feeCeiling` (the documented
-///  `mintFeeCeilingGwei`), and the last cancellation offers exactly that: once
-///  it is on its way and still not included, the fee stays above the ceiling
-///  or the chain is not including transactions, the two stated conditions it
-///  can fail on.
+///  `mintFeeCeilingGwei`), and the last cancellation offers exactly that. The
+///  mint and every cancellation before the last offer at most ten elevenths
+///  of it, so the last always outbids them by the 10% a node asks of a
+///  replacement: once it is on its way and still not included, the fee
+///  stays above the ceiling or the chain is not including transactions, the
+///  two stated conditions it can fail on.
 ///
 ///  Logs: the search of the Contract's mint logs asks for at most
 ///  `logRangeBlocks` blocks at a time (1,000 by default, under the cap common
@@ -273,6 +280,11 @@ export function publicClientMintChain(
   const higher = (a: bigint, b: bigint) => (a > b ? a : b);
   // 110% of what was signed, rounded up: what a node asks of a replacement.
   const outbid = (fee: bigint) => (fee * 11n + 9n) / 10n;
+  // What the mint and every cancellation before the last offer at most: ten
+  // elevenths of the ceiling, rounded down, so that the last, at the ceiling
+  // itself, is at least 110% of anything signed before it at its nonce, fee
+  // and tip alike, and a node that asks that of a replacement takes it.
+  const belowLast = (feeCeiling * 10n) / 11n;
 
   const sign = async (
     tx: { to: Address; data?: Hex; gas: bigint; nonce: bigint },
@@ -284,7 +296,7 @@ export function publicClientMintChain(
     const before = [floor, signedAt.get(tx.nonce)].filter((f): f is Fees => f !== undefined);
     const floorFee = before.reduce((most, f) => higher(most, outbid(f.maxFeePerGas)), 0n);
     const floorTip = before.reduce((most, f) => higher(most, outbid(f.maxPriorityFeePerGas)), 0n);
-    const maxFeePerGas = atCeiling ? feeCeiling : lower(higher(estimate.maxFeePerGas * feeMultiple, floorFee), feeCeiling);
+    const maxFeePerGas = atCeiling ? feeCeiling : lower(higher(estimate.maxFeePerGas * feeMultiple, floorFee), belowLast);
     const maxPriorityFeePerGas = lower(higher(estimate.maxPriorityFeePerGas * feeMultiple, floorTip), maxFeePerGas);
     const raw = await account.signTransaction({
       type: "eip1559",

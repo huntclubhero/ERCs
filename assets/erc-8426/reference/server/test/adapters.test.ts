@@ -182,6 +182,28 @@ describe("the production mint chain: a later transaction at a nonce outbids what
     expect(atLeastTenPercentOver(next.maxFeePerGas, cancel.maxFeePerGas)).toBe(true);
   });
 
+  it("signs the mint and every cancellation before the last at no more than ten elevenths of the ceiling, so the last, at the ceiling, outbids every one of them by 10%", async () => {
+    // The node's estimate is within 10% of the ceiling (base fee 160 gwei,
+    // ceiling 200): a mint at the estimate could not be replaced by a
+    // cancellation at the ceiling under a node's 10% price bump.
+    const ceiling = parseGwei("200");
+    const cap = (ceiling * 10n) / 11n;
+    const chain = publicClientMintChain(clientWithBaseFee({ base: parseGwei("160") }), minter, CONTRACT, 1, ceiling);
+    const signed = [fees(await chain.signMint(holder.address, 0n, 100_000n))];
+    for (let attempt = 0; attempt < MAX_CANCELLATIONS - 1; attempt += 1) {
+      signed.push(fees(await chain.signCancel(0n, attempt, signed[signed.length - 1])));
+    }
+    for (const earlier of signed) {
+      expect(earlier.maxFeePerGas <= cap && earlier.maxPriorityFeePerGas <= earlier.maxFeePerGas).toBe(true);
+    }
+    const last = fees(await chain.signCancel(0n, MAX_CANCELLATIONS - 1, signed[signed.length - 1]));
+    expect(last.maxFeePerGas).toBe(ceiling);
+    for (const earlier of signed) {
+      expect(atLeastTenPercentOver(last.maxFeePerGas, earlier.maxFeePerGas)).toBe(true);
+      expect(atLeastTenPercentOver(last.maxPriorityFeePerGas, earlier.maxPriorityFeePerGas)).toBe(true);
+    }
+  });
+
   it("keeps the fees it signed at a nonce only until that nonce is decided, and never more than a bounded number of nonces", async () => {
     const chain = publicClientMintChain(clientWithBaseFee({ base: parseGwei("2") }), minter, CONTRACT, 1, parseGwei("200"));
     await chain.signMint(holder.address, 0n, 100_000n);
@@ -208,8 +230,11 @@ describe("the production mint chain: a later transaction at a nonce outbids what
     const cancel = fees(await restarted.signCancel(0n, 0, signedBefore));
     expect(atLeastTenPercentOver(cancel.maxFeePerGas, signedBefore.maxFeePerGas)).toBe(true);
     expect(atLeastTenPercentOver(cancel.maxPriorityFeePerGas, signedBefore.maxPriorityFeePerGas)).toBe(true);
+    // A cancellation before the last stops at ten elevenths of the ceiling;
+    // only the last offers the ceiling itself.
     const capped = fees(await restarted.signCancel(0n, 1, { maxFeePerGas: parseGwei("48"), maxPriorityFeePerGas: parseGwei("3") }));
-    expect(capped.maxFeePerGas).toBe(ceiling);
+    expect(capped.maxFeePerGas).toBe((ceiling * 10n) / 11n);
+    expect(fees(await restarted.signCancel(0n, MAX_CANCELLATIONS - 1, { maxFeePerGas: parseGwei("48"), maxPriorityFeePerGas: parseGwei("3") })).maxFeePerGas).toBe(ceiling);
   });
 });
 
