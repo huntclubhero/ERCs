@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import { parseSiweMessage } from "viem/siwe";
 
+import { createNonceStore } from "../src/nonceStore.js";
 import { buildHarness, newSigner } from "./helpers.js";
 
 describe("POST /challenge", () => {
@@ -50,5 +51,33 @@ describe("POST /challenge", () => {
     const res = await request(app).post("/challenge").send({ account: "not-an-address" });
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("invalid_request");
+  });
+});
+
+describe("the nonce store behind /challenge and /manifest/:tokenId/challenge", () => {
+  it("holds no more nonces than were issued within one nonce lifetime: every issue drops the ones that have expired", async () => {
+    const store = createNonceStore();
+    for (let i = 0; i < 10_000; i += 1) {
+      store.issue(`n${i}`, 1_000, 0);
+    }
+    expect(store.held()).toBe(10_000);
+    // Issued after all of them expired, never presented.
+    store.issue("late", 10_000_000, 2_000);
+    expect(store.held()).toBe(1);
+    expect(store.consume("late", 2_000)).toBe(true);
+  });
+
+  it("drops the expired nonces of the challenge endpoints, which anyone can ask for, on the server's own clock", async () => {
+    const nonces = createNonceStore();
+    const h = buildHarness({}, { nonces });
+    const account = newSigner();
+    for (let i = 0; i < 5; i += 1) {
+      expect((await request(h.app).get(`/manifest/1/challenge?address=${account.address}`)).status).toBe(200);
+    }
+    expect(nonces.held()).toBe(5);
+    h.clock.advance(h.config.nonceTtlSeconds * 1000);
+    const res = await request(h.app).post("/challenge").send({ account: account.address, chainId: 1, contract: h.config.contract, tokenId: "1", action: "feed" });
+    expect(res.status).toBe(200);
+    expect(nonces.held()).toBe(1);
   });
 });

@@ -5,7 +5,7 @@ import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from 
 import type { Address } from "viem";
 
 import { defaultConfig, type ServerConfig } from "../src/config.js";
-import { createNonceStore } from "../src/nonceStore.js";
+import { createNonceStore, type NonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier } from "../src/verifiers.js";
 import { createPassStore, type PassStore } from "../src/passStore.js";
 import type { ChainReader } from "../src/chainReader.js";
@@ -91,14 +91,14 @@ export interface Harness {
 /// Assemble the server with the test collaborators: the EOA-only verifier (so
 ///  no chain is needed to check signatures), a fake chain reader, and a
 ///  controllable clock shared by the app and its authorization logic.
-export function buildHarness(configOverrides: Partial<ServerConfig> = {}): Harness {
+export function buildHarness(configOverrides: Partial<ServerConfig> = {}, options: { nonces?: NonceStore } = {}): Harness {
   const config = defaultConfig(configOverrides);
   const clock = createClock();
   const chain = new FakeChainReader();
   const passStore = createPassStore(config, clock.now);
   const app = createApp({
     config,
-    nonces: createNonceStore(),
+    nonces: options.nonces ?? createNonceStore(),
     verifier: eoaSignatureVerifier(),
     chain,
     passStore,

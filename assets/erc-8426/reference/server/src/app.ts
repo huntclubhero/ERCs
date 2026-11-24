@@ -139,7 +139,7 @@ export function createApp(deps: AppDeps): Express {
     const nonce = generateSiweNonce();
     const issuedAt = new Date(now());
     const expirationTime = new Date(now() + config.challengeTtlSeconds * 1000);
-    deps.nonces.issue(nonce, now() + config.nonceTtlSeconds * 1000);
+    deps.nonces.issue(nonce, now() + config.nonceTtlSeconds * 1000, now());
     const message = buildChallengeMessage({
       domain: config.domain,
       uri: config.uri,
