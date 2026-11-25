@@ -228,6 +228,21 @@ describe("losing entitlement, found by the issuer's own fresh read (ERC-721)", (
     expect((await request(h.app).post(link)).status).toBe(200);
   });
 
+  it("answers an account it holds no block for not_owner as before, where it holds one for the owner", async () => {
+    const h = build();
+    const owner = newSigner();
+    h.mintTo(owner);
+    const manifest = (await claim(h, owner)).body;
+    expect(h.passStore.datedAt("1")).toBe(1n);
+    // The block held is the owner's. Another account's proof, read behind it,
+    // is refused as it always was, and the owner's pass is untouched.
+    h.chain.lag = 1;
+    const refused = await claim(h, newSigner());
+    expect([refused.status, refused.body.error]).toEqual([403, "not_owner"]);
+    h.chain.lag = 0;
+    expect((await request(h.app).get(path(manifest.formats.apple))).status).toBe(200);
+  });
+
   it("leaves the buyer's pass untouched when the seller's proof is refused", async () => {
     const h = build();
     const seller = newSigner();
