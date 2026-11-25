@@ -50,8 +50,8 @@ export interface MintDeps {
   mintChain: MintChain;
   mintStore: MintStore;
   /// The documented eligibility rule, beyond the per-account limit: whether
-  ///  this server mints for the account at all. "Each mint costs the Pass
-  ///  Issuer a transaction, so the rule SHOULD bound mints by something a
+  ///  this server mints for the account at all. Each mint costs the Pass
+  ///  Issuer a transaction, and "The rule SHOULD bound mints by something a
   ///  newly generated key does not have": a deployment supplies that here (an
   ///  allowlist, a purchase, an invitation). When omitted every account is
   ///  admitted and only the limit applies, which is fit for a test network
