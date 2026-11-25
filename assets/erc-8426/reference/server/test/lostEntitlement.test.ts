@@ -49,6 +49,21 @@ async function claim(h: H, account: PrivateKeyAccount) {
   return withProof(request(h.app).get("/manifest/1"), message, await account.signMessage({ message }));
 }
 
+/// The account's signed action on token 1, through POST /action.
+async function act(h: H, account: PrivateKeyAccount) {
+  const target = { chainId: h.config.chainId, contract: h.config.contract, tokenId: "1", action: "feed" };
+  const challenge = await request(h.app).post("/challenge").send({ account: account.address, ...target });
+  const message = challenge.body.message as string;
+  return request(h.app).post("/action").send({ message, signature: await account.signMessage({ message }), ...target });
+}
+
+/// The account's signed request to rotate the URLs of token 1.
+async function rotate(h: H, account: PrivateKeyAccount) {
+  const challenge = await request(h.app).get(`/manifest/1/challenge?address=${account.address}&action=rotate`);
+  const message = challenge.body.message as string;
+  return withProof(request(h.app).post("/manifest/1/rotate"), message, await account.signMessage({ message }));
+}
+
 const feedLink = (h: H): string => new URL(h.passStore.actionLinks("1").feed ?? "").pathname;
 const path = (url: string): string => new URL(url).pathname;
 
@@ -88,19 +103,128 @@ describe("losing entitlement, found by the issuer's own fresh read (ERC-721)", (
     expect((await request(h.app).post(link)).status).toBe(404);
   });
 
-  it("a lagging read retires nothing", async () => {
+  it("a lagging read retires nothing, and the owner behind it is answered read_failed, never not_owner", async () => {
+    const h = build();
+    const owner = newSigner();
+    h.mintTo(owner);
+    const manifest = (await claim(h, owner)).body;
+    const link = feedLink(h);
+    // A node one block behind: at its newest block the token did not exist.
+    h.chain.lag = 1;
+    const stale = await request(h.app).post(link);
+    expect([stale.status, stale.body]).toEqual([503, { error: "read_failed" }]);
+    expect(stale.headers["retry-after"]).toBeDefined();
+    const staleClaim = await claim(h, owner);
+    expect([staleClaim.status, staleClaim.body]).toEqual([503, { error: "read_failed" }]);
+    expect(staleClaim.headers["retry-after"]).toBeDefined();
+    h.chain.lag = 0;
+    // The pass was dated after that block, so the read observed nothing.
+    expect((await request(h.app).post(link)).status).toBe(200);
+    expect((await request(h.app).get(path(manifest.formats.apple))).status).toBe(200);
+  });
+
+  it("serves the same account with a fresh challenge once the node has caught up, and the proof that met the lagging read stays spent", async () => {
+    const h = build();
+    const owner = newSigner();
+    h.mintTo(owner);
+    const manifest = (await claim(h, owner)).body;
+    h.chain.lag = 1;
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${owner.address}`);
+    const message = challenge.body.message as string;
+    const signature = await owner.signMessage({ message });
+    const stale = await withProof(request(h.app).get("/manifest/1"), message, signature);
+    expect([stale.status, stale.body]).toEqual([503, { error: "read_failed" }]);
+    h.chain.lag = 0;
+    // The nonce was spent before the read, as under the ERC-1155 binding: the
+    // retry of read_failed is a fresh challenge, never the same proof.
+    const again = await withProof(request(h.app).get("/manifest/1"), message, signature);
+    expect([again.status, again.body.error]).toEqual([401, "nonce_invalid"]);
+    const fresh = await claim(h, owner);
+    expect(fresh.status).toBe(200);
+    // Nothing was retired: the account keeps the URLs it was issued.
+    expect(fresh.body).toEqual(manifest);
+  });
+
+  it("answers the owner's signed action and its rotation request behind a lagging node read_failed too, and both succeed once it has caught up", async () => {
     const h = build();
     const owner = newSigner();
     h.mintTo(owner);
     await claim(h, owner);
     const link = feedLink(h);
-    // A node one block behind: at its newest block the token did not exist.
     h.chain.lag = 1;
-    const stale = await request(h.app).post(link);
-    expect(stale.status).toBe(403);
+    const staleAction = await act(h, owner);
+    expect([staleAction.status, staleAction.body]).toEqual([503, { error: "read_failed" }]);
+    expect(staleAction.headers["retry-after"]).toBeDefined();
+    const staleRotation = await rotate(h, owner);
+    expect([staleRotation.status, staleRotation.body]).toEqual([503, { error: "read_failed" }]);
+    expect(staleRotation.headers["retry-after"]).toBeDefined();
+    h.chain.lag = 0;
+    // Nothing was retired or rotated, and each succeeds with a fresh challenge.
+    expect((await request(h.app).post(link)).status).toBe(200);
+    expect((await act(h, owner)).status).toBe(200);
+    expect((await rotate(h, owner)).status).toBe(200);
+  });
+
+  it("still refuses a sale as not_owner and retires on it, after a lagging read that retired nothing", async () => {
+    const h = build();
+    const seller = newSigner();
+    h.mintTo(seller);
+    await claim(h, seller);
+    const link = feedLink(h);
+    h.chain.lag = 1;
+    expect((await request(h.app).post(link)).status).toBe(503);
+    h.chain.lag = 0;
+    // Sold. This read is newer than the block held for the seller.
+    h.chain.transfer("1", newSigner().address);
+    const refused = await claim(h, seller);
+    expect([refused.status, refused.body.error]).toEqual([403, "not_owner"]);
+    h.chain.transfer("1", seller.address);
+    expect((await request(h.app).post(link)).status).toBe(404);
+  });
+
+  it("takes a read at the very block held for the account as an observation: only an older read is answered read_failed", async () => {
+    const h = build();
+    const owner = newSigner();
+    h.mintTo(owner);
+    await claim(h, owner);
+    const link = feedLink(h);
+    expect(h.passStore.datedAt("1")).toBe(1n);
+    // A reorganization replaces block 1 with one that holds no mint: the read
+    // is at block 1 again, and at it the account owns nothing.
+    h.chain.reorganize(1, () => []);
+    const refused = await request(h.app).post(link);
+    expect([refused.status, refused.body.error]).toEqual([403, "not_owner"]);
+    expect((await request(h.app).post(link)).status).toBe(404);
+  });
+
+  it("answers not_owner as before where the read names no block: it cannot be compared with the block held", async () => {
+    const h = build();
+    const owner = newSigner();
+    h.mintTo(owner);
+    await claim(h, owner);
+    const link = feedLink(h);
+    h.chain.lag = 1;
+    h.reader.dated = false;
+    expect((await request(h.app).post(link)).status).toBe(403);
     expect((await claim(h, owner)).status).toBe(403);
     h.chain.lag = 0;
-    // The pass was dated after that block, so the read observed nothing.
+    expect((await request(h.app).post(link)).status).toBe(200);
+  });
+
+  it("answers not_owner as before where no block is held for the account", async () => {
+    const h = build();
+    const owner = newSigner();
+    h.mintTo(owner);
+    // Issued on a read that named no block.
+    h.reader.dated = false;
+    await claim(h, owner);
+    expect(h.passStore.datedAt("1")).toBeUndefined();
+    const link = feedLink(h);
+    h.reader.dated = true;
+    h.chain.lag = 1;
+    expect((await request(h.app).post(link)).status).toBe(403);
+    expect((await claim(h, owner)).status).toBe(403);
+    h.chain.lag = 0;
     expect((await request(h.app).post(link)).status).toBe(200);
   });
 

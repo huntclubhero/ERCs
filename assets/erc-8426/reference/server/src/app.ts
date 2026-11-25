@@ -5,7 +5,7 @@ import { assertMintTiming, type ServerConfig } from "./config.js";
 import type { NonceStore } from "./nonceStore.js";
 import type { SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
-import type { PassStore, PassFormat } from "./passStore.js";
+import { olderThanHeld, type PassStore, type PassFormat } from "./passStore.js";
 import { buildChallengeMessage, generateSiweNonce } from "./siwe.js";
 import { normalizeTokenId, type AssetNamespace } from "./caip.js";
 import { authorize, statusFor, type AuthorizeResult, type AuthorizeTarget } from "./authorize.js";
@@ -76,7 +76,13 @@ async function entitlementTag(deps: AppDeps, tokenId: string): Promise<string> {
 ///  moves its pass's date forward. A read that finds it no longer the owner
 ///  is the observation of a loss of entitlement (Gated acquisition), and
 ///  retires the URLs and links issued to that account on this very request,
-///  unless the read is older than the pass (see `retireOnLoss`).
+///  unless the read is older than the block held for the account (see
+///  `olderThanHeld`). Such a read comes from a node behind the one that last
+///  found the account entitled: it retires nothing and is no verdict on the
+///  account, so `not_owner` (which says do not retry) becomes `read_failed`,
+///  as the ERC-1155 path answers the same read. The nonce is spent either
+///  way, before the read, so the retry is a fresh challenge. Returns the
+///  result to answer with.
 ///
 ///  This is the only way this server learns of a loss: it takes no transfer
 ///  events. A server that does keeps, for each account, the block of the read
@@ -87,15 +93,19 @@ async function entitlementTag(deps: AppDeps, tokenId: string): Promise<string> {
 ///  every transfer out does that; under an extension, or the ERC-1155
 ///  binding's balance, a read at the transfer's block decides, and where that
 ///  read cannot be taken the transfer retires nothing.
-function observe(passStore: PassStore, tokenId: string, result: AuthorizeResult): void {
+function observe(passStore: PassStore, tokenId: string, result: AuthorizeResult): AuthorizeResult {
   if (result.account === undefined || result.block === undefined) {
-    return;
+    return result;
   }
   if (result.ok) {
     passStore.foundEntitled(tokenId, result.account, result.block);
   } else if (result.error === "not_owner") {
+    if (olderThanHeld(passStore, tokenId, result.account, result.block)) {
+      return { ok: false, error: "read_failed" };
+    }
     passStore.retireOnLoss(tokenId, result.account, result.block);
   }
+  return result;
 }
 
 /// Build the reference server. Every collaborator is injected so a test can
@@ -259,8 +269,7 @@ export function createApp(deps: AppDeps): Express {
         await entitlementTag(deps, target.tokenId),
       );
       const outcome = await repeats.join(key, now(), async (): Promise<Outcome> => {
-        const result = await authorize({ message, signature, target }, deps);
-        observe(passStore, target.tokenId, result);
+        const result = observe(passStore, target.tokenId, await authorize({ message, signature, target }, deps));
         if (!result.ok) {
           return { status: statusFor(result.error), body: { error: result.error } };
         }
@@ -818,9 +827,9 @@ async function checkGatedProof(
     action,
     namespace: erc1155Entitled ? "erc1155" : "erc721",
   };
-  const result = await authorize({ message, signature, target, entitled: erc1155Entitled }, deps);
+  let result = await authorize({ message, signature, target, entitled: erc1155Entitled }, deps);
   if (!erc1155Entitled) {
-    observe(deps.passStore, tokenId, result);
+    result = observe(deps.passStore, tokenId, result);
   }
   if (!result.ok) {
     const status = statusFor(result.error);

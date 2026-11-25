@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { getAddress, type Address } from "viem";
+import { getAddress, isAddressEqual, type Address } from "viem";
 
 import type { ServerConfig } from "./config.js";
 import { normalizeTokenId } from "./caip.js";
@@ -96,6 +96,21 @@ export interface PassStore {
   ///  new URLs. A read older than the pass, or a pass that was never dated,
   ///  changes nothing. Returns whether anything was retired.
   retireOnLoss(tokenId: string, account: Address, block: bigint): boolean;
+}
+
+/// Whether a read taken at `block` is older than the block the store holds
+///  for `account`: the token's passes are issued to that account, they are
+///  dated, and the read is from before that date. Such a read "reflects an
+///  earlier state of the chain than the one in which it last found that
+///  account entitled" (Gated acquisition): where it finds the account not
+///  entitled it is no observation of a loss and no verdict on the account,
+///  so the request behind it is answered `read_failed`, as a read that could
+///  not be taken is, and never `not_owner`. False where no block is held for
+///  the account (nothing is issued to it, or its pass was never dated).
+export function olderThanHeld(passStore: PassStore, tokenId: string, account: Address, block: bigint): boolean {
+  const last = passStore.lastIssuedTo(tokenId);
+  const held = passStore.datedAt(tokenId);
+  return last !== undefined && isAddressEqual(last, account) && held !== undefined && block < held;
 }
 
 interface TokenPasses {

@@ -2,7 +2,7 @@ import { isAddressEqual, type Address } from "viem";
 
 import type { ServerConfig } from "./config.js";
 import { readOwner, type ChainReader } from "./chainReader.js";
-import type { PassStore, ActionBinding } from "./passStore.js";
+import { olderThanHeld, type PassStore, type ActionBinding } from "./passStore.js";
 
 /// One rejection reason per condition of "The capability configuration" that
 ///  a followed link can fail, plus the fresh read that could not be taken. As
@@ -11,7 +11,7 @@ export type CapabilityError =
   | "unknown_capability" // no live link (never minted, rotated away, or not this configuration)
   | "binding_mismatch" // the request names an action other than the one the link is bound to
   | "not_owner" // the fresh read does not name the account the link was issued to
-  | "read_failed"; // the fresh ownership read could not be taken
+  | "read_failed"; // the fresh ownership read could not be taken, or is older than the block held for the account
 
 export interface CapabilityDeps {
   config: ServerConfig;
@@ -104,8 +104,14 @@ export async function authorizeCapabilityAction(
     // URLs and links are retired on this very request. Otherwise the link
     // that was just refused would answer again if the token came back, with
     // nobody having done anything: the holder stopped guarding the pass when
-    // the token left.
+    // the token left. A read older than the block held for that account
+    // comes from a node behind the one that last found it entitled: it is no
+    // observation and no verdict, so nothing is retired and the answer is
+    // `read_failed`, as under the ERC-1155 binding, never `not_owner`.
     if (binding.issuedTo !== undefined && block !== undefined) {
+      if (olderThanHeld(deps.passStore, binding.tokenId, binding.issuedTo, block)) {
+        return { ok: false, error: "read_failed" };
+      }
       deps.passStore.retireOnLoss(binding.tokenId, binding.issuedTo, block);
     }
     return { ok: false, error: "not_owner" };
