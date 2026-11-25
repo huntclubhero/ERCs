@@ -556,6 +556,144 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
   });
 });
 
+/// One mint for the signer that lands and reverts, carried to its decided
+///  outcome: `not_minted`.
+async function mintThatReverts(h: H, signer: PrivateKeyAccount) {
+  const mint = await begin(h, signer);
+  expect(mint.first.status).toBe(202);
+  h.chain.revertMints = true;
+  settle(h);
+  h.chain.revertMints = false;
+  const answer = await mint.again();
+  expect([answer.status, answer.body]).toEqual([409, { error: "not_minted" }]);
+  return mint;
+}
+
+describe("the bound on mints that revert is part of the eligibility rule", () => {
+  it("refuses the next verified proof as not_eligible, sending nothing, once the mints that reverted for one account reach the bound, which is stated as a number: 3 by default", async () => {
+    const h = build();
+    const signer = newSigner();
+    for (let reverted = 0; reverted < 3; reverted += 1) {
+      await mintThatReverts(h, signer);
+    }
+    expect(h.chain.mintsSent()).toHaveLength(3);
+    const refused = await begin(h, signer);
+    expect([refused.first.status, refused.first.body]).toEqual([403, { error: "not_eligible" }]);
+    expect(h.chain.mintsSent()).toHaveLength(3);
+    // The nonce of the refused proof is spent like that of any other proof the
+    // rule does not admit: its repeat is told the same, and so is the next.
+    expect((await refused.again()).body).toEqual({ error: "not_eligible" });
+    expect((await begin(h, signer)).first.body).toEqual({ error: "not_eligible" });
+    expect(h.chain.mintsSent()).toHaveLength(3);
+    // The count is the account's own: another account mints.
+    expect((await begin(h)).first.status).toBe(202);
+    // Three it was: the number the configuration states.
+    expect(h.config.mintRevertsPerAccount).toBe(3);
+  });
+
+  it("lets an account under the bound try again with a fresh challenge after a mint that reverted, and counts that mint once however often it is asked about", async () => {
+    const h = build({ mintRevertsPerAccount: 2 });
+    const signer = newSigner();
+    const reverted = await mintThatReverts(h, signer);
+    // The record says the mint itself landed and minted nothing.
+    expect(await h.store.all()).toMatchObject([{ state: "not_minted", reverted: true }]);
+    expect((await reverted.again()).body).toEqual({ error: "not_minted" });
+    expect((await reverted.again()).body).toEqual({ error: "not_minted" });
+    // One mint that reverted, under a bound of two: a fresh challenge mints.
+    const next = await begin(h, signer);
+    expect(next.first.status).toBe(202);
+    settle(h);
+    const answer = await next.again();
+    expect([answer.status, answer.body.tokenId]).toEqual([200, "1"]);
+  });
+
+  it("applies the bound in the step that writes the record, with the limit: a proof signed before the last mint reverted is refused there", async () => {
+    const h = build({ mintRevertsPerAccount: 1, mintsPerAccount: 2 });
+    const signer = newSigner();
+    // Signed while the account had no mint that reverted.
+    const pickup = newPickup();
+    const early = await signMint(h, signer, pickup);
+    await mintThatReverts(h, signer);
+    const refused = await present(h.app, early, pickup);
+    expect([refused.status, refused.body]).toEqual([403, { error: "not_eligible" }]);
+    expect(h.chain.mintsSent()).toHaveLength(1);
+    // Nothing before the step refused it: the step was given the bound, and
+    // no refusal decided ahead of it.
+    expect(h.store.commits.at(-1)).toMatchObject({ mintRevertsPerAccount: 1, mintsPerAccount: 2 });
+    expect(h.store.commits.at(-1)?.refused).toBeUndefined();
+    // The record of the refusal took no place in the minter's line.
+    expect((await h.store.all()).at(-1)).toMatchObject({ state: "not_eligible", sent: [] });
+    expect((await h.store.all()).at(-1)?.txNonce).toBeUndefined();
+  });
+
+  it("does not count a mint the server's own cancellation ended", async () => {
+    const h = build({ mintRevertsPerAccount: 1 });
+    const signer = newSigner();
+    h.chain.holdMints = true;
+    const cancelled = await begin(h, signer);
+    h.clock.advance(seconds(h.config.mintFirstCancellationSeconds + 1));
+    expect((await cancelled.again()).status).toBe(202);
+    settle(h);
+    expect((await cancelled.again()).body).toEqual({ error: "not_minted" });
+    expect((await h.store.all())[0]?.sent.map((s) => s.kind)).toEqual(["mint", "cancel"]);
+    expect((await h.store.all())[0]?.reverted).toBeUndefined();
+    h.chain.holdMints = false;
+    // Under a bound of one, the account is admitted again: nothing counted.
+    await mintThatReverts(h, signer);
+    // That one counts, and the bound is reached.
+    expect((await begin(h, signer)).first.body).toEqual({ error: "not_eligible" });
+  });
+
+  it("does not count a mint for which nothing was sent", async () => {
+    const h = build({ mintRevertsPerAccount: 1 });
+    const signer = newSigner();
+    h.chain.soldOut = true;
+    const declined = await begin(h, signer);
+    expect([declined.first.status, declined.first.body]).toEqual([409, { error: "not_minted" }]);
+    expect(h.chain.sends).toHaveLength(0);
+    expect((await h.store.all())[0]?.reverted).toBeUndefined();
+    h.chain.soldOut = false;
+    await mintThatReverts(h, signer);
+    expect((await begin(h, signer)).first.body).toEqual({ error: "not_eligible" });
+  });
+
+  it("does not count a mint whose transaction nonce another transaction of the minter consumed", async () => {
+    const h = build({ mintRevertsPerAccount: 1 });
+    const signer = newSigner();
+    h.chain.refuseSends = true;
+    const displaced = await begin(h, signer);
+    h.chain.refuseSends = false;
+    // The operator uses the mint's place by hand, and that is settled.
+    h.chain.useMinterNonce(1);
+    h.chain.mine(DEPTH);
+    expect((await displaced.again()).body).toEqual({ error: "not_minted" });
+    expect((await h.store.all())[0]?.reverted).toBeUndefined();
+    await mintThatReverts(h, signer);
+    expect((await begin(h, signer)).first.body).toEqual({ error: "not_eligible" });
+  });
+
+  it("counts every mint that reverted where several were in flight together, so with more than one mint per account the bound can be passed by the mints in flight", async () => {
+    const h = build({ mintRevertsPerAccount: 1, mintsPerAccount: 2 });
+    const signer = newSigner();
+    const pickupA = newPickup();
+    const pickupB = newPickup();
+    const proofA = await signMint(h, signer, pickupA);
+    const proofB = await signMint(h, signer, pickupB);
+    expect((await present(h.app, proofA, pickupA)).status).toBe(202);
+    expect((await present(h.app, proofB, pickupB)).status).toBe(202);
+    h.chain.revertMints = true;
+    settle(h);
+    h.chain.revertMints = false;
+    expect((await present(h.app, proofA, pickupA)).body).toEqual({ error: "not_minted" });
+    expect((await present(h.app, proofB, pickupB)).body).toEqual({ error: "not_minted" });
+    // Two reverted under a bound of one: one more than the bound, which is
+    // mintsPerAccount minus one. Nothing more is sent for the account.
+    expect((await h.store.all()).map((record) => record.reverted)).toEqual([true, true]);
+    expect((await begin(h, signer)).first.body).toEqual({ error: "not_eligible" });
+    expect(h.chain.mintsSent()).toHaveLength(2);
+  });
+});
+
 describe("the pickup value", () => {
   it("refuses a presentation without the matching value before the nonce is spent, when the hash came first", async () => {
     const h = build();

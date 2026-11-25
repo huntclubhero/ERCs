@@ -22,6 +22,8 @@ import { expiringMap } from "./nonceStore.js";
 ///     write leaves the holder's proof as good as new. Because the write is
 ///     conditional on the nonce having no record, two workers that both
 ///     verified one proof commit one mint, whatever locks did or did not hold.
+///     The bound on mints that revert is part of the eligibility rule, and
+///     is applied in this step too, counted from the same records.
 ///   - `update` changes a record only if nobody changed it since it was read
 ///     (the version). It answers false without writing otherwise, and the
 ///     caller then reports where the mint stands; it never tries again in a
@@ -133,6 +135,12 @@ export interface MintRecord {
   tokenId?: string;
   tokenIds?: string[];
   mintBlock?: bigint;
+  /// The outcome was decided as not minted because the mint itself landed
+  ///  and minted nothing: it counts as one that reverted, against
+  ///  `mintRevertsPerAccount`. Written with that outcome, in the same write.
+  ///  Absent where a cancellation or another transaction of the minter
+  ///  consumed the mint's transaction nonce, and where nothing was sent.
+  reverted?: true;
   /// When the outcome was decided as minted. The repeat window runs from
   ///  here.
   decidedAtMs?: number;
@@ -164,6 +172,9 @@ export interface CommitInput {
   nowMs: number;
   /// The eligibility limit, applied inside the step.
   mintsPerAccount: number;
+  /// The bound on the account's mints that reverted, applied inside the step
+  ///  too: it is part of the eligibility rule.
+  mintRevertsPerAccount: number;
   /// A refusal decided before the step: the rule does not admit the account,
   ///  or the Contract would refuse the mint. The nonce is spent all the same.
   refused?: "not_eligible" | "not_minted";
@@ -227,6 +238,15 @@ export function mintsCountedIn(records: MintRecord[]): number {
   return records.reduce((total, record) => total + mintsCounted(record), 0);
 }
 
+/// How many of the records are mints that reverted: sent, landed, and decided
+///  as not minted from the mint's own logs. "A mint whose transaction nonce
+///  the Pass Issuer's own cancellation or another of its own transactions
+///  consumed does not count against that bound", and neither does a verdict
+///  of not minted written where nothing was sent.
+export function revertsCountedIn(records: MintRecord[]): number {
+  return records.filter((record) => record.state === "not_minted" && record.reverted === true).length;
+}
+
 export function createMintStore(): MintStore {
   const challenges = new Map<string, IssuedMintChallenge>();
   const expiring = expiringMap(challenges, (challenge) => challenge.expiresAtMs);
@@ -288,7 +308,8 @@ export function createMintStore(): MintStore {
         return copy(existing);
       }
       const account = getAddress(input.account);
-      const mints = mintsCountedIn(all().filter((r) => r.account === account));
+      const own = all().filter((r) => r.account === account);
+      const mints = mintsCountedIn(own);
       const record: MintRecord = {
         nonce: input.nonce,
         version: 1,
@@ -300,7 +321,9 @@ export function createMintStore(): MintStore {
         createdAtMs: input.nowMs,
         sent: [],
       };
-      if (input.refused === "not_eligible") {
+      // The bound on mints that revert is part of the rule: at it, the rule
+      // does not mint for the account, whatever else it would admit.
+      if (input.refused === "not_eligible" || revertsCountedIn(own) >= input.mintRevertsPerAccount) {
         record.state = "not_eligible";
       } else if (mints >= input.mintsPerAccount) {
         record.state = "already_minted";

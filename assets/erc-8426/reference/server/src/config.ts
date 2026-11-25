@@ -84,6 +84,21 @@ export interface ServerConfig {
   ///  mint included, and never from what the account holds.
   mintsPerAccount: number;
 
+  /// The bound on mints that revert, which is part of the eligibility rule:
+  ///  once this many mints sent for one account have ended `not_minted`
+  ///  because the mint itself landed and minted nothing, the next verified
+  ///  proof of that account is refused as `not_eligible` and nothing is sent.
+  ///  Such a mint costs the minter its gas and the account nothing, so an
+  ///  account that can make its mints revert could otherwise spend the minter
+  ///  without end. Counted from the server's own record, over all time, in
+  ///  the step that applies `mintsPerAccount`. A mint whose transaction nonce
+  ///  a cancellation or another transaction of the minter consumed does not
+  ///  count, and neither does a mint for which nothing was sent. Mints in
+  ///  flight together can each revert, so where `mintsPerAccount` is above 1
+  ///  the most one account can reach is this number plus `mintsPerAccount`
+  ///  minus one; with one mint per account it is this number exactly.
+  mintRevertsPerAccount: number;
+
   /// The stated depth. A mint's outcome is decided once whatever consumed its
   ///  transaction nonce is this many blocks deep; until then the answer is
   ///  pending, and no token id or manifest is released.
@@ -154,6 +169,7 @@ export function defaultConfig(overrides: Partial<ServerConfig> = {}): ServerConf
     mintAction: "mint",
     mintUri: "https://issuer.example/wallet-pass/mint",
     mintsPerAccount: 1,
+    mintRevertsPerAccount: 3,
     mintDepthBlocks: 12,
     mintFirstCancellationSeconds: 120,
     mintBlockSeconds: 12,

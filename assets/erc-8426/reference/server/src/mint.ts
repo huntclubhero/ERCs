@@ -58,10 +58,10 @@ export interface MintDeps {
   ///  and nothing else. The function only reads, and is asked after the
   ///  proof verifies and before the commit, not inside it: it counts nothing,
   ///  so its answer for an account does not change between the two, while
-  ///  what the rule counts (the limit) is applied inside the commit. A rule
-  ///  that counts or consumes something (a supply, an invite code) does so
-  ///  inside the store's commit, the one step in which the limit is applied
-  ///  and the record written.
+  ///  what the rule counts (the limit, and the mints that reverted) is
+  ///  applied inside the commit. A rule that counts or consumes something (a
+  ///  supply, an invite code) does so inside the store's commit, the one step
+  ///  in which the limit is applied and the record written.
   eligible?: (account: Address) => boolean | Promise<boolean>;
   now?: () => number;
 }
@@ -415,6 +415,7 @@ async function firstPresentation(
     pickupHash,
     nowMs,
     mintsPerAccount: config.mintsPerAccount,
+    mintRevertsPerAccount: config.mintRevertsPerAccount,
     refused: !admitted ? "not_eligible" : declined ? "not_minted" : undefined,
     minter: mintChain.minter,
     gas,
@@ -779,7 +780,10 @@ async function advance(record: MintRecord, deps: MintDeps, nowMs: number, gapFro
       }
       return { delayed: false };
     case "not_minted":
-      if (await deps.mintStore.update(record.nonce, record.version, { state: "not_minted" })) {
+      // A mint that landed and minted nothing counts as one that reverted,
+      // and the record says so in the write that decides the outcome: the
+      // commit bounds those per account (`mintRevertsPerAccount`).
+      if (await deps.mintStore.update(record.nonce, record.version, said.reverted ? { state: "not_minted", reverted: true } : { state: "not_minted" })) {
         settle(record, deps);
       }
       return { delayed: false };
@@ -824,9 +828,16 @@ function pastDocumentedTime(record: MintRecord, config: ServerConfig, nowMs: num
 ///     is not yet the stated depth deep.
 ///   - "nothing_mined": the transaction nonce is not consumed; `count` is
 ///     the minter's count at the head, the lowest nonce not consumed.
+///   - "not_minted": `reverted` says the mint itself is what consumed the
+///     nonce, by its own receipt, and its logs show no mint to the account:
+///     it "counts as one that reverted" (The outcome). Not where a
+///     cancellation consumed the nonce, and not where no receipt on the
+///     record says what did: that is another transaction of the minter's,
+///     or one of this record's whose receipt the node does not serve, and
+///     what cannot be told apart from those is not counted.
 type ChainSays =
   | { outcome: "minted"; tokenIds: string[]; block: bigint }
-  | { outcome: "not_minted" }
+  | { outcome: "not_minted"; reverted: boolean }
   | { outcome: "not_deep_yet" }
   | { outcome: "nothing_mined"; count: bigint };
 
@@ -856,7 +867,7 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
     // A cancellation or a revert minted nothing. Logs that show one mint to
     // the account name the token; more than one, every token.
     const tokenIds = sent.kind === "mint" ? mintedTokenIds(receipt, config.contract, record.account) : [];
-    return tokenIds.length === 0 ? { outcome: "not_minted" } : { outcome: "minted", tokenIds, block: receipt.blockNumber };
+    return tokenIds.length === 0 ? { outcome: "not_minted", reverted: sent.kind === "mint" } : { outcome: "minted", tokenIds, block: receipt.blockNumber };
   }
   if (mined) {
     return { outcome: "not_deep_yet" };
@@ -894,7 +905,7 @@ async function chainSays(record: MintRecord, deps: MintDeps, others: Set<Hex>): 
   // is `not_minted`, one is the token, more than one is every token.
   const [first] = mints;
   if (first === undefined) {
-    return { outcome: "not_minted" };
+    return { outcome: "not_minted", reverted: false };
   }
   return { outcome: "minted", tokenIds: mints.map((found) => found.tokenId), block: first.blockNumber };
 }
