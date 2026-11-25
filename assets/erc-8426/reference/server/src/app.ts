@@ -90,7 +90,7 @@ async function entitlementTag(deps: AppDeps, tokenId: string): Promise<string> {
 ///  block retires nothing, and a transfer out of the account at a later block
 ///  that left it no longer entitled at the transfer's block retires its URLs,
 ///  even where a later read finds it entitled again. Under bare `ownerOf`
-///  every transfer out does that; under an extension, or the ERC-1155
+///  every transfer out to another account does that; under an extension, or the ERC-1155
 ///  binding's balance, a read at the transfer's block decides, and where that
 ///  read cannot be taken the transfer retires nothing.
 function observe(passStore: PassStore, tokenId: string, result: AuthorizeResult): AuthorizeResult {

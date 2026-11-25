@@ -342,7 +342,7 @@ async function firstPresentation(
   const windowMs = config.mintRepeatWindowSeconds * 1000;
 
   // "Where a hash was sent, the Pass Issuer MUST refuse as `invalid_request`,
-  // whenever it arrives, before the nonce is spent and without a mint, every
+  // whenever it arrives, without spending the nonce and without a mint, every
   // presentation that does not carry the matching value." Where none was
   // sent, the hash on the challenge is the one the first presentation that
   // verified carried (below), and is refused against in the same way.
