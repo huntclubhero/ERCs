@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { gzipSync } from "node:zlib";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import request from "supertest";
 import type { Express } from "express";
 import type { PrivateKeyAccount } from "viem/accounts";
@@ -473,5 +474,186 @@ describe("a signature check that could not be taken", () => {
     for (const res of await everyRoute(buildWith(() => new Error("signature of the wrong length")))) {
       expect([res.status, res.body.error]).toEqual([401, "signature_invalid"]);
     }
+  });
+});
+
+/// A request the server could not read never reaches a route, so no route
+///  answers it. It is still a refusal of a challenge request, a manifest
+///  request or a state-changing action, and is answered as one: JSON, a listed
+///  code, and nothing of the server's own workings.
+describe("a request the server could not read", () => {
+  const POST_ROUTES = ["/challenge", "/action", `/manifest/${TOKEN_ID}/rotate`, "/links/some-capability"];
+
+  // Some of these tests listen on the server's log: a test that fails must
+  // not leave its listener in place for the next one.
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function expectRefusal(res: request.Response) {
+    expect([res.status, res.body]).toEqual([400, { error: "invalid_request" }]);
+    expect(res.headers["content-type"]).toMatch(/^application\/json/);
+    expect(res.text).not.toMatch(/node_modules|\bat \S+ \(/);
+  }
+
+  it("answers a body that is not JSON as invalid_request (400), as JSON and with no stack trace, on every POST route", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    for (const route of POST_ROUTES) {
+      expectRefusal(await request(h.app).post(route).set("Content-Type", "application/json").send("{not json"));
+    }
+  });
+
+  it("answers a body over the size limit the same way", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    for (const route of POST_ROUTES) {
+      expectRefusal(await request(h.app).post(route).send({ message: "x".repeat(20_000), signature: "0x00" }));
+    }
+  });
+
+  it("answers a path that does not decode the same way", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    for (const route of ["/manifest/%E0%A4%A", "/manifest/%E0%A4%A/challenge", "/passes/apple/%E0%A4%A", "/links/%E0%A4%A"]) {
+      expectRefusal(await request(h.app).get(route));
+    }
+  });
+
+  it("answers every other body the parser refuses the same way, and logs none of them as a fault: a charset that is not UTF, a compressed body", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const route of POST_ROUTES) {
+      expectRefusal(await request(h.app).post(route).set("Content-Type", "application/json; charset=iso-8859-1").send("{}"));
+      // A compressed body is not accepted, whether or not it would inflate.
+      expectRefusal(await request(h.app).post(route).set("Content-Type", "application/json").set("Content-Encoding", "gzip").send("{}"));
+    }
+    expect(logged).not.toHaveBeenCalled();
+  });
+
+  it("refuses a compressed request body as invalid_request (400), well formed or corrupt, and logs neither as a fault", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const body = { account: newSigner().address, chainId: 1, contract: h.config.contract, tokenId: TOKEN_ID, action: ACTION };
+    // The request as it stands, not compressed, is served.
+    expect((await request(h.app).post("/challenge").send(body)).status).toBe(200);
+    // The same request compressed, sent as the bytes they are.
+    const zipped = gzipSync(Buffer.from(JSON.stringify(body), "utf8"));
+    const gzipped = (bytes: Buffer) =>
+      request(h.app)
+        .post("/challenge")
+        .set("Content-Type", "application/json")
+        .set("Content-Encoding", "gzip")
+        .serialize(() => bytes as unknown as string)
+        .send(bytes);
+    // Well formed: it would inflate to the request above. It is not inflated.
+    expectRefusal(await gzipped(zipped));
+    // Corrupt: cut short, and bytes that were never gzip.
+    expectRefusal(await gzipped(zipped.subarray(0, zipped.length - 8)));
+    expectRefusal(await gzipped(Buffer.from("these bytes are not gzip", "utf8")));
+    expect(logged).not.toHaveBeenCalled();
+  });
+
+  it("tells a body the parser refused by its type alone, and by exactly the six types it documents for one", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    // The parser's own errors, as it documents them. Two of the six cannot be
+    // raised through this test's client (a body whose length is not its
+    // Content-Length, a client that gives up mid-body), so each is handed to
+    // the last handler as the parser hands it on: an error with that type.
+    const documented: Array<[string, number]> = [
+      ["entity.parse.failed", 400],
+      ["entity.too.large", 413],
+      ["charset.unsupported", 415],
+      ["encoding.unsupported", 415],
+      ["request.size.invalid", 400],
+      ["request.aborted", 400],
+    ];
+    for (const [type, status] of documented) {
+      const nonces = createNonceStore();
+      const h = buildHarness(
+        { manifestMode: "gated" },
+        {
+          nonces: {
+            ...nonces,
+            issue: () => {
+              throw Object.assign(new Error(type), { type, status });
+            },
+          },
+        },
+      );
+      expectRefusal(await request(h.app).get(`/manifest/${TOKEN_ID}/challenge?address=${newSigner().address}`));
+    }
+    expect(logged).not.toHaveBeenCalled();
+  });
+
+  it("answers the parser's four other documented types as the server's own fault: none of them is a caller's doing here", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    // Two belong to an option and to a parser this server does not use, and
+    // two say the server itself mishandled the request's stream.
+    const others: Array<[string, number]> = [
+      ["entity.verify.failed", 403],
+      ["parameters.too.many", 413],
+      ["stream.encoding.set", 500],
+      ["stream.not.readable", 500],
+    ];
+    for (const [type, status] of others) {
+      const nonces = createNonceStore();
+      const h = buildHarness(
+        { manifestMode: "gated" },
+        {
+          nonces: {
+            ...nonces,
+            issue: () => {
+              throw Object.assign(new Error(type), { type, status });
+            },
+          },
+        },
+      );
+      const res = await request(h.app).get(`/manifest/${TOKEN_ID}/challenge?address=${newSigner().address}`);
+      expect([type, res.status, res.body]).toEqual([type, 500, { error: "internal_error" }]);
+    }
+    expect(logged).toHaveBeenCalledTimes(others.length);
+  });
+
+  it("answers an error a collaborator threw as internal_error and logs it, whatever marks it carries: a type and a 4xx status, or a URIError", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    // Neither is Express refusing the request: the first only looks like one
+    // of the body parser's errors, the second like the router's.
+    const thrown = [Object.assign(new Error("upstream said no"), { type: "invalid-json", status: 404 }), new URIError("URI malformed")];
+    for (const error of thrown) {
+      const nonces = createNonceStore();
+      const h = buildHarness(
+        { manifestMode: "gated" },
+        {
+          nonces: {
+            ...nonces,
+            issue: () => {
+              throw error;
+            },
+          },
+        },
+      );
+      const res = await request(h.app).get(`/manifest/${TOKEN_ID}/challenge?address=${newSigner().address}`);
+      expect([res.status, res.body]).toEqual([500, { error: "internal_error" }]);
+      expect(res.headers["content-type"]).toMatch(/^application\/json/);
+    }
+    expect(logged.mock.calls.map(([error]) => error)).toEqual(thrown);
+  });
+
+  it("answers a route that throws as internal_error (500), as JSON and with no stack trace, and says so on the server's own log", async () => {
+    const h = buildHarness({ manifestMode: "public" });
+    h.chain.setOwner(h.config.contract, TOKEN_ID, newSigner().address);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    // The second error carries a status of its own, as an RPC library's does
+    // for the answer it got: that is not the caller's request being malformed.
+    const thrown = [new Error("the pass store is down"), Object.assign(new Error("the pass store is down"), { status: 429 })];
+    for (const error of thrown) {
+      vi.spyOn(h.passStore, "getManifest").mockImplementation(() => {
+        throw error;
+      });
+      const res = await request(h.app).get(`/manifest/${TOKEN_ID}`);
+      expect([res.status, res.body]).toEqual([500, { error: "internal_error" }]);
+      expect(res.headers["content-type"]).toMatch(/^application\/json/);
+      expect(res.text).not.toMatch(/pass store is down|node_modules/);
+    }
+    expect(logged.mock.calls.map(([error]) => error)).toEqual(thrown);
+    logged.mockRestore();
   });
 });

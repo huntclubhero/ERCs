@@ -60,11 +60,13 @@ export interface AuthorizeDeps {
 }
 
 /// `block` is the block the fresh read was taken at, where the reader names
-///  one. A `not_owner` refusal carries the claimed account and that block
-///  too, so the caller can act on the loss the read observed.
+///  one. A `not_owner` refusal of the `ownerOf` read carries the claimed
+///  account, the owner the read found (null: none) and that block too, so
+///  the caller can act on what the read observed, about the claimed account
+///  or about any other.
 export type AuthorizeResult =
   | { ok: true; account: Address; block?: bigint }
-  | { ok: false; error: AuthError; account?: Address; block?: bigint };
+  | { ok: false; error: AuthError; account?: Address; owner?: Address | null; block?: bigint };
 
 /// Map each rejection reason to an HTTP status: malformed or mis-scoped input
 ///  is a 400, a failed possession or freshness check is 401, a valid proof
@@ -206,7 +208,7 @@ export async function authorize(input: AuthorizeInput, deps: AuthorizeDeps): Pro
     return { ok: false, error: "read_failed" };
   }
   if (read.owner === null || !isAddressEqual(read.owner, parsed.address)) {
-    return { ok: false, error: "not_owner", account: parsed.address, block: read.block };
+    return { ok: false, error: "not_owner", account: parsed.address, owner: read.owner, block: read.block };
   }
 
   return { ok: true, account: parsed.address, block: read.block };

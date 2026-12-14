@@ -5,7 +5,7 @@ import type { Express } from "express";
 import type { Address } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 
-import { assertMintTiming, defaultConfig, MAX_CANCELLATIONS, MINT_BLOCK_SLACK_SECONDS, MINT_LINE_TIMER_SECONDS, mintPendingBoundSeconds, type ServerConfig } from "../src/config.js";
+import { assertMintTiming, defaultConfig, MAX_CANCELLATIONS, MINT_BLOCK_SLACK_SECONDS, MINT_LINE_TIMER_SECONDS, mintBlockGapSeconds, mintPendingBoundSeconds, type ServerConfig } from "../src/config.js";
 import { createNonceStore } from "../src/nonceStore.js";
 import { eoaSignatureVerifier, VerifierUnavailable, type SignatureVerifier } from "../src/verifiers.js";
 import { createPassStore } from "../src/passStore.js";
@@ -457,6 +457,63 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
     expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, delayed: true, tokenIds: [] });
   });
 
+  it("repeats the line's delayed verdict at the mint challenge endpoint while the read behind it is no older than one block gap", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    h.chain.baseFeePerGas = BigInt(h.config.mintFeeCeilingGwei + 1) * 1_000_000_000n;
+    const { signer, first } = await begin(h);
+    expect(first.body).toEqual({ pending: true, delayed: true });
+    // The fee falls at once, and nothing carries the line forward. The
+    // verdict of the line's last step still stands, one block gap later.
+    h.chain.baseFeePerGas = 1_000_000_000n;
+    h.clock.advance(seconds(mintBlockGapSeconds(h.config)));
+    const res = await getChallenge(h, signer.address);
+    expect([res.status, res.body]).toEqual([202, { pending: true, delayed: true, tokenIds: [] }]);
+    expect(res.headers["retry-after"]).toBe("60");
+  });
+
+  it("does not repeat the line's delayed verdict at the mint challenge endpoint once the read behind it is older than one block gap", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    h.chain.baseFeePerGas = BigInt(h.config.mintFeeCeilingGwei + 1) * 1_000_000_000n;
+    const { signer, first } = await begin(h);
+    expect(first.body).toEqual({ pending: true, delayed: true });
+    // The fee falls at once, and nothing carries the line forward: no
+    // request, no timer. "A read counts ... only where a node or bundler
+    // answered it within the gap before the Pass Issuer answers": past it,
+    // the read that showed the fee above the ceiling says nothing, and this
+    // endpoint's own read of the head shows every condition holding.
+    h.chain.baseFeePerGas = 1_000_000_000n;
+    h.clock.advance(seconds(mintBlockGapSeconds(h.config)) + 1);
+    const res = await getChallenge(h, signer.address);
+    expect([res.status, res.body]).toEqual([202, { pending: true, tokenIds: [] }]);
+    expect(res.headers["retry-after"]).toBe("5");
+  });
+
+  it("dates the line's delayed verdict with the newest step that found it, not the first, so a verdict the line keeps finding is repeated", async () => {
+    const h = build();
+    h.chain.holdMints = true;
+    h.chain.holdCancels = true;
+    const { signer, again } = await begin(h);
+    for (let period = 1; period <= 7; period += 1) {
+      h.clock.advance(seconds(h.config.mintFirstCancellationSeconds));
+      await again();
+    }
+    expect((await again()).body).toEqual({ pending: true, delayed: true });
+    // The timer carries the line forward twice. Each step finds the last
+    // cancellation still not included, which only the line can find: the
+    // head this endpoint reads shows a chain that makes blocks at a low fee.
+    for (let step = 0; step < 2; step += 1) {
+      h.clock.advance(seconds(MINT_LINE_TIMER_SECONDS));
+      expect(await advanceLine(h.deps)).toBe(true);
+    }
+    // More than one block gap after the verdict first said delayed, and one
+    // timer interval after the newest step that found it.
+    h.clock.advance(seconds(MINT_LINE_TIMER_SECONDS));
+    expect(3 * MINT_LINE_TIMER_SECONDS).toBeGreaterThan(mintBlockGapSeconds(h.config));
+    expect((await getChallenge(h, signer.address)).body).toEqual({ pending: true, delayed: true, tokenIds: [] });
+  });
+
   it("does not count a token the account was sent by someone else", async () => {
     const h = build();
     const signer = newSigner();
@@ -529,6 +586,133 @@ describe("eligibility is decided before the mint, by the issuer's own rule and i
     expect(behind.body).toEqual({ error: "read_failed" });
     h.chain.lag = 0;
     expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: ["1"] });
+  });
+
+  it("takes the read of what the account still holds as an observation: where it finds the token gone, the account's URLs and links are retired", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    const apple = `/passes/apple/${capabilityTokenFromUrl(answer.body.manifest.formats.apple)}`;
+    const link = new URL(h.passStore.actionLinks("1").feed!).pathname;
+    // Sold. Nothing else is asked of the server: the mint challenge endpoint
+    // takes the only read, and that read finds the account no longer the owner.
+    h.chain.transfer("1", newSigner().address);
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: [] });
+    expect(h.passStore.lastIssuedTo("1")).toBeUndefined();
+    // Bought back. Nothing the account was issued answers again.
+    h.chain.transfer("1", signer.address);
+    expect((await request(h.app).post(link)).status).toBe(404);
+    expect((await request(h.app).get(apple)).status).toBe(404);
+  });
+
+  it("retires nothing on that read where it is older than the block held for the account, and says read_failed, never a shorter list", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    expect((await again()).status).toBe(200);
+    const link = new URL(h.passStore.actionLinks("1").feed!).pathname;
+    // The token leaves and comes back, and the account is found the owner
+    // again at the newer block.
+    h.chain.transfer("1", newSigner().address); // block 5
+    h.chain.transfer("1", signer.address); // block 6
+    expect((await request(h.app).post(link)).status).toBe(200);
+    expect(h.passStore.datedAt("1")).toBe(6n);
+    // A node one block behind: past the mint, and before the block held for
+    // the account. At its head another account owns the token.
+    h.chain.lag = 1;
+    const behind = await getChallenge(h, signer.address);
+    expect([behind.status, behind.body]).toEqual([503, { error: "read_failed" }]);
+    expect(behind.headers["retry-after"]).toBeDefined();
+    h.chain.lag = 0;
+    expect(h.passStore.lastIssuedTo("1")).toBe(signer.address);
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: ["1"] });
+  });
+
+  it("says read_failed, never a shorter list, where that read is from before the block kept after a retirement and finds the owner kept, not the account", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h); // the mint is in block 1, head 4
+    expect((await again()).status).toBe(200);
+    const buyer = newSigner();
+    h.chain.transfer("1", buyer.address); // block 5
+    h.chain.mine(); // head 6
+    // Asked at head 6: the token is gone, the account's URLs are retired,
+    // and the read at block 6, which found the buyer, is kept.
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: [] });
+    expect([h.passStore.lastIssuedTo("1"), h.passStore.retiredAt("1"), h.passStore.ownerAtRetirement("1")]).toEqual([undefined, 6n, buyer.address]);
+    h.chain.transfer("1", signer.address); // block 7: the token is the account's again
+    // A node at block 5 finds the buyer the owner, as the read at block 6
+    // did. The read agrees with what is held, and is from before it: it is
+    // no verdict on the account, which holds the token now.
+    h.chain.lag = 2;
+    const behind = await getChallenge(h, signer.address);
+    expect([behind.status, behind.body]).toEqual([503, { error: "read_failed" }]);
+    expect(behind.headers["retry-after"]).toBeDefined();
+    expect([h.passStore.lastIssuedTo("1"), h.passStore.retiredAt("1")]).toEqual([undefined, 6n]);
+    // A node at block 4 finds the account the owner, from before the sale
+    // this server has seen. That older read puts no token on the list.
+    h.chain.lag = 3;
+    const older = await getChallenge(h, signer.address);
+    expect([older.status, older.body]).toEqual([503, { error: "read_failed" }]);
+    // A read at the block kept is a verdict, and the list is given.
+    h.chain.lag = 1;
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: [] });
+    h.chain.lag = 0;
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: ["1"] });
+    // That read, at block 7, is kept in place of the one at block 6.
+    expect([h.passStore.retiredAt("1"), h.passStore.ownerAtRetirement("1")]).toEqual([7n, signer.address]);
+  });
+
+  it("says read_failed, never a shorter list, where that read is from before the date of another account's pass and still finds that account", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h); // head 4
+    expect((await again()).status).toBe(200);
+    const buyer = newSigner();
+    h.chain.transfer("1", buyer.address); // block 5
+    h.chain.mine(2); // head 7
+    // The buyer claims at head 7: the token's passes are issued to it, dated 7.
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${buyer.address}`);
+    const message = challenge.body.message as string;
+    expect((await withProof(request(h.app).get("/manifest/1"), message, await buyer.signMessage({ message }))).status).toBe(200);
+    expect([h.passStore.lastIssuedTo("1"), h.passStore.datedAt("1")]).toEqual([buyer.address, 7n]);
+    h.chain.transfer("1", signer.address); // block 8: back to the minted account
+    // A node at block 6 still finds the buyer the owner: no verdict on the
+    // minted account, and the buyer's pass is left as it is.
+    h.chain.lag = 2;
+    const behind = await getChallenge(h, signer.address);
+    expect([behind.status, behind.body]).toEqual([503, { error: "read_failed" }]);
+    expect(behind.headers["retry-after"]).toBeDefined();
+    expect([h.passStore.lastIssuedTo("1"), h.passStore.datedAt("1")]).toEqual([buyer.address, 7n]);
+    // A node at block 4 finds the minted account the owner, from before the
+    // sale. That older read puts no token on the list either.
+    h.chain.lag = 4;
+    const older = await getChallenge(h, signer.address);
+    expect([older.status, older.body]).toEqual([503, { error: "read_failed" }]);
+    expect([h.passStore.lastIssuedTo("1"), h.passStore.datedAt("1")]).toEqual([buyer.address, 7n]);
+    // At block 7, the date of that pass, the read is a verdict: the list is given.
+    h.chain.lag = 1;
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: [] });
+    h.chain.lag = 0;
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: ["1"] });
+  });
+
+  it("still lists the token on a read from before the date of the account's own pass that finds it the owner", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h); // head 4
+    expect((await again()).status).toBe(200);
+    h.chain.mine(2); // head 6
+    // The account's link, followed at head 6, moves the date of its pass to block 6.
+    expect((await request(h.app).post(new URL(h.passStore.actionLinks("1").feed!).pathname)).status).toBe(200);
+    expect(h.passStore.datedAt("1")).toBe(6n);
+    // A node one block behind still finds the account the owner: the read
+    // agrees with what is held, and it finds the account that asks.
+    h.chain.lag = 1;
+    expect((await getChallenge(h, signer.address)).body).toEqual({ error: "already_minted", tokenIds: ["1"] });
+    expect(h.passStore.datedAt("1")).toBe(6n);
   });
 
   it("declines, before anything is sent, a mint that asks for more gas than the ceiling", async () => {
@@ -1029,6 +1213,277 @@ describe("the chain decides the outcome", () => {
     const answer = await again();
     expect(answer.status).toBe(403);
     expect(answer.body).toEqual({ error: "not_owner" });
+  });
+});
+
+describe("the mint answer's fresh read is an observation too", () => {
+  it("retires what the first answer issued when a repeat's read finds the token gone, so it does not answer again when the token comes back", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    const apple = `/passes/apple/${capabilityTokenFromUrl(answer.body.manifest.formats.apple)}`;
+    const link = new URL(h.passStore.actionLinks("1").feed!).pathname;
+    // Sold. The only read taken is the one a repeat of the mint request takes.
+    h.chain.transfer("1", newSigner().address);
+    const refused = await again();
+    expect([refused.status, refused.body]).toEqual([403, { error: "not_owner" }]);
+    expect(h.passStore.lastIssuedTo("1")).toBeUndefined();
+    h.chain.transfer("1", signer.address);
+    expect((await request(h.app).post(link)).status).toBe(404);
+    expect((await request(h.app).get(apple)).status).toBe(404);
+  });
+
+  it("retires the URLs of another account the token's passes are issued to, where the read finds that account no longer the owner", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h);
+    // Before the minted account ever asks again, its token is sold to an
+    // account that acquires the pass, and that account sells it on.
+    const buyer = newSigner();
+    h.chain.transfer("1", buyer.address);
+    const challenge = await request(h.app).get(`/manifest/1/challenge?address=${buyer.address}`);
+    const message = challenge.body.message as string;
+    const acquired = await withProof(request(h.app).get("/manifest/1"), message, await buyer.signMessage({ message }));
+    expect(acquired.status).toBe(200);
+    const buyersToken = capabilityTokenFromUrl(acquired.body.formats.apple as string);
+    h.chain.transfer("1", newSigner().address);
+    // The mint answer's read finds neither of them the owner. The minted
+    // account is refused, and the buyer's URLs, the ones issued, are retired.
+    const refused = await again();
+    expect([refused.status, refused.body]).toEqual([403, { error: "not_owner" }]);
+    expect(h.passStore.lastIssuedTo("1")).toBeUndefined();
+    expect(h.passStore.resolveCapability(buyersToken)).toBeNull();
+  });
+});
+
+describe("the mint answer issues on what the pass store holds when it issues", () => {
+  /// The account's claim of token 1 through the gated manifest route.
+  async function acquire(app: Express, account: PrivateKeyAccount) {
+    const challenge = await request(app).get(`/manifest/1/challenge?address=${account.address}`);
+    const message = challenge.body.message as string;
+    return withProof(request(app).get("/manifest/1"), message, await account.signMessage({ message }));
+  }
+
+  /// Run `meanwhile` while the mint answer waits on the store write that says
+  ///  it issues URLs: the write is taken, and its answer reaches the mint
+  ///  answer only after `meanwhile` has finished.
+  function duringTheWrite(h: H, meanwhile: () => Promise<void>): () => void {
+    const update = h.store.update;
+    let ran = false;
+    h.store.update = async (nonce, version, patch) => {
+      const ok = await update(nonce, version, patch);
+      if ("manifestIssued" in patch && !ran) {
+        ran = true;
+        await meanwhile();
+      }
+      return ok;
+    };
+    return () => {
+      h.store.update = update;
+      expect(ran).toBe(true);
+    };
+  }
+
+  it("does not overwrite a buyer's claim that lands while the answer waits on its store write: read_failed, nothing retired, the date not moved back", async () => {
+    const h = build();
+    const { again } = await begin(h);
+    settle(h); // the mint is in block 1, and the head is block 4
+    const buyer = newSigner();
+    let bought: request.Response | undefined;
+    const done = duringTheWrite(h, async () => {
+      // The answer's read, at block 4, found the minted account the owner.
+      // Before it issues, that account sells, and the buyer claims on a read
+      // at the newer block.
+      h.chain.transfer("1", buyer.address); // block 5
+      bought = await acquire(h.app, buyer);
+    });
+    const answer = await again();
+    done();
+    expect(bought?.status).toBe(200);
+    expect([answer.status, answer.body]).toEqual([503, { error: "read_failed" }]);
+    expect(answer.headers["retry-after"]).toBeDefined();
+    // The buyer's pass is as its claim left it.
+    expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+    expect(h.passStore.datedAt("1")).toBe(5n);
+    expect(h.passStore.getManifest("1")).toEqual(bought?.body);
+    expect((await request(h.app).get(new URL(bought?.body.formats.apple as string).pathname)).status).toBe(200);
+    expect((await request(h.app).post(new URL(h.passStore.actionLinks("1").feed!).pathname)).status).toBe(200);
+    // The record says the answer was about to issue URLs, and the account
+    // holds none: its repeat carries the token id alone.
+    const repeat = await again();
+    expect([repeat.status, repeat.body]).toEqual([200, { tokenId: "1" }]);
+  });
+
+  it("does not hand the minted account the URLs of a buyer that claimed while the answer waited", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    // The token's passes are already issued to the minted account, on its
+    // mint, and its record does not say so yet (an answer whose record could
+    // not be written): the answer has no URLs to issue, only to give again.
+    h.passStore.recordIssuance("1", signer.address, { block: 4n, byMint: true });
+    const own = h.passStore.rotateOnTransfer("1");
+    const buyer = newSigner();
+    let bought: request.Response | undefined;
+    const done = duringTheWrite(h, async () => {
+      h.chain.transfer("1", buyer.address); // block 5
+      bought = await acquire(h.app, buyer);
+    });
+    const answer = await again();
+    done();
+    expect(bought?.status).toBe(200);
+    expect(bought?.body.formats.apple).not.toBe(own.formats.apple);
+    expect([answer.status, answer.body]).toEqual([503, { error: "read_failed" }]);
+    expect(h.passStore.lastIssuedTo("1")).toBe(buyer.address);
+    expect(h.passStore.getManifest("1")).toEqual(bought?.body);
+  });
+
+  it("takes over from a claim that landed while it waited where its own read is not the older one", async () => {
+    const h = build();
+    const { signer, again } = await begin(h);
+    settle(h);
+    // The token went to another account and came back before the answer.
+    const other = newSigner();
+    h.chain.transfer("1", other.address); // block 5
+    h.chain.transfer("1", signer.address); // block 6
+    let claimed: request.Response | undefined;
+    const done = duringTheWrite(h, async () => {
+      // The other account claims through a node one block behind, where it
+      // is the owner. Nothing is issued yet, so its claim is served.
+      h.chain.lag = 1;
+      claimed = await acquire(h.app, other);
+      h.chain.lag = 0;
+    });
+    const answer = await again();
+    done();
+    expect(claimed?.status).toBe(200);
+    // The answer's read, at block 6, is newer than that claim's, at block 5:
+    // the minted account is issued its URLs, and the other account's go.
+    expect(answer.status).toBe(200);
+    expect(answer.body.manifest.formats.apple).not.toBe(claimed?.body.formats.apple);
+    expect(h.passStore.lastIssuedTo("1")).toBe(signer.address);
+    expect(h.passStore.datedAt("1")).toBe(6n);
+    expect(h.passStore.resolveCapability(capabilityTokenFromUrl(claimed?.body.formats.apple as string))).toBeNull();
+  });
+
+  it("answers read_failed, issuing nothing, where its read is older than the read that retired another account's URLs for the id", async () => {
+    const h = build();
+    const other = newSigner();
+    h.chain.mintFromElsewhere(other.address);
+    const { signer, again } = await begin(h);
+    h.chain.mine();
+    // Token 1 is the other account's for now, and it acquires its pass.
+    const claimOther = () => acquire(h.app, other);
+    expect((await claimOther()).status).toBe(200);
+    h.chain.mine(3);
+    // A deep reorganization gives token 1 to the minted account.
+    h.chain.reorganize(4, (txs) => [...txs].reverse());
+    h.chain.mine(DEPTH); // head 7
+    await advanceLine(h.deps);
+    expect((await h.store.all())[0]?.state).toBe("minted");
+    // The minted account sells the token. The other account's own proof,
+    // read at the head, finds it no longer the owner: its URLs are retired,
+    // and the passes are issued to no one. The owner that read found is the
+    // buyer.
+    h.chain.transfer("1", newSigner().address); // block 8
+    expect((await claimOther()).status).toBe(403);
+    expect(h.passStore.lastIssuedTo("1")).toBeUndefined();
+    // The token comes back to the minted account.
+    h.chain.transfer("1", signer.address); // block 9
+    // A node at a block after the mint and before the read that retired:
+    // the minted account is the owner there, and the read at block 8 found
+    // another.
+    h.chain.lag = 5;
+    const stale = await again();
+    expect([stale.status, stale.body]).toEqual([503, { error: "read_failed" }]);
+    expect(h.passStore.lastIssuedTo("1")).toBeUndefined();
+    h.chain.lag = 0;
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(h.passStore.lastIssuedTo("1")).toBe(signer.address);
+  });
+
+  it("issues to the minted account where its read is from before the read that retired another account's URLs and finds the owner that read found", async () => {
+    const h = build();
+    const other = newSigner();
+    h.chain.mintFromElsewhere(other.address);
+    const { signer, again } = await begin(h);
+    h.chain.mine();
+    // Token 1 is the other account's for now, and it acquires its pass.
+    const claimOther = () => acquire(h.app, other);
+    expect((await claimOther()).status).toBe(200);
+    h.chain.mine(3);
+    // A deep reorganization gives token 1 to the minted account.
+    h.chain.reorganize(4, (txs) => [...txs].reverse());
+    h.chain.mine(DEPTH); // head 7
+    await advanceLine(h.deps);
+    expect((await h.store.all())[0]?.state).toBe("minted");
+    // The other account's own proof, read at the head, finds it no longer
+    // the owner: its URLs are retired, and the passes are issued to no one.
+    // The owner that read found is the minted account.
+    expect((await claimOther()).status).toBe(403);
+    expect([h.passStore.lastIssuedTo("1"), h.passStore.retiredAt("1")]).toEqual([undefined, 7n]);
+    // A node at a block after the mint and before the read that retired: it
+    // finds the minted account the owner, as that read did. The pass is
+    // dated with the block kept.
+    h.chain.lag = 4;
+    const answer = await again();
+    expect(answer.status).toBe(200);
+    expect(answer.body.manifest.formats.apple).toBeDefined();
+    expect([h.passStore.lastIssuedTo("1"), h.passStore.datedAt("1")]).toEqual([signer.address, 7n]);
+  });
+
+  it("takes the account the passes are issued to from the pass store as it is when it issues, where the two reads cannot be compared", async () => {
+    // The ownership reader names no head here, so a claim is not dated. The
+    // mint chain still names one for the mint answer's own read.
+    const config = defaultConfig({ manifestMode: "gated", mintDepthBlocks: DEPTH });
+    const clock = createClock();
+    const chain = new FakeMintChain(config.contract);
+    const store = flaky(createMintStore());
+    const passStore = createPassStore(config, clock.now);
+    const app = createApp({
+      config,
+      nonces: createNonceStore(),
+      verifier: eoaSignatureVerifier(),
+      chain: { ownerOf: (contract, tokenId, block) => chain.ownerOf(contract, tokenId, block) },
+      passStore,
+      mint: { chain, store },
+      now: clock.now,
+    });
+    const signer = newSigner();
+    const pickup = newPickup();
+    const challenge = await request(app).get(`/mint/challenge?address=${signer.address}&pickupHash=${pickupHashOf(pickup)}`);
+    const message = challenge.body.message as string;
+    const proof = { message, signature: await signer.signMessage({ message }) };
+    expect((await present(app, proof, pickup)).status).toBe(202);
+    chain.mine(1 + DEPTH);
+    // The passes are already issued to the minted account, as above.
+    passStore.recordIssuance("1", signer.address, { block: 4n, byMint: true });
+    passStore.rotateOnTransfer("1");
+    const buyer = newSigner();
+    let bought: request.Response | undefined;
+    const update = store.update;
+    store.update = async (nonce, version, patch) => {
+      const ok = await update(nonce, version, patch);
+      if ("manifestIssued" in patch && bought === undefined) {
+        chain.transfer("1", buyer.address);
+        bought = await acquire(app, buyer);
+      }
+      return ok;
+    };
+    const answer = await present(app, proof, pickup);
+    store.update = update;
+    // The buyer's claim names no block, so it cannot be compared with the
+    // block held, and neither can the answer's read with it: each is served
+    // in turn, and each retires what the other was issued. The answer issues
+    // URLs of its own. It never gives the buyer's.
+    expect(bought?.status).toBe(200);
+    expect(answer.status).toBe(200);
+    expect(answer.body.manifest.formats.apple).not.toBe(bought?.body.formats.apple);
+    expect(passStore.lastIssuedTo("1")).toBe(signer.address);
+    expect(passStore.resolveCapability(capabilityTokenFromUrl(bought?.body.formats.apple as string))).toBeNull();
   });
 });
 
@@ -1747,6 +2202,21 @@ describe("pending, and how it ends", () => {
     // Nothing was spent: the same request goes on.
     expect((await present(h.app, proof, pickup)).status).toBe(202);
   });
+
+  it("answers a mint request whose body is not JSON, or is over the size limit, as invalid_request, JSON and never an error page", async () => {
+    const h = build();
+    // The body of a mint request is the issuer's own to use, and optional.
+    // One that cannot be read is a malformed request, answered as every
+    // other answer of the endpoint is.
+    const notJson = await request(h.app).post("/mint").set("Content-Type", "application/json").send("{not json");
+    const tooLarge = await request(h.app).post("/mint").send({ invite: "x".repeat(20_000) });
+    for (const res of [notJson, tooLarge]) {
+      expect([res.status, res.body]).toEqual([400, { error: "invalid_request" }]);
+      expect(res.headers["content-type"]).toMatch(/^application\/json/);
+      expect(res.headers["cache-control"]).toBe("no-store");
+    }
+    expect(h.chain.sends).toHaveLength(0);
+  });
 });
 
 describe("a repeated mint request", () => {
@@ -2127,7 +2597,9 @@ describe("what an independent review found", () => {
     const stale = await again();
     expect(stale.status).toBe(503);
     expect(stale.body).toEqual({ error: "read_failed" });
-    expect((await request(h.app).get(othersUrl)).status).toBe(200);
+    expect(h.passStore.resolveCapability(capabilityTokenFromUrl(othersUrl))).toEqual({ tokenId: "1", format: "apple" });
+    expect(h.passStore.lastIssuedTo("1")).toBe(other.address);
+    expect((await request(h.app).get(othersUrl)).status).toBe(503);
     h.chain.lag = 0;
     const answer = await again();
     expect(answer.status).toBe(200);

@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import express from "express";
 import request from "supertest";
 import { getAddress, type Address } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
@@ -303,6 +304,29 @@ describe("the ERC-1155 binding: losing entitlement", () => {
     expect((await download(h, url)).status).toBe(200);
   });
 
+  it("serves every answer on an acquisition URL with Cache-Control: no-store, refusals included", async () => {
+    const h = build();
+    const holder = newSigner();
+    h.balances.set(holder.address, ID, 1n);
+    const url = (await claim(h, holder)).body.formats.apple as string;
+    const answers = [await download(h, url)];
+    h.balances.lag = 2;
+    answers.push(await download(h, url));
+    h.balances.lag = 0;
+    h.balances.failing = true;
+    answers.push(await download(h, url));
+    h.balances.failing = false;
+    h.balances.set(holder.address, ID, 0n);
+    answers.push(await download(h, url));
+    answers.push(await download(h, url));
+    // The pass, a read behind the block held, a read that failed, the loss
+    // found, the URL retired.
+    expect(answers.map((res) => res.status)).toEqual([200, 503, 503, 403, 404]);
+    for (const res of answers) {
+      expect(res.headers["cache-control"]).toBe("no-store");
+    }
+  });
+
   it("changes nothing on a download whose read cannot be taken", async () => {
     const h = build();
     const holder = newSigner();
@@ -314,6 +338,179 @@ describe("the ERC-1155 binding: losing entitlement", () => {
     expect(res.body.error).toBe("read_failed");
     h.balances.failing = false;
     expect((await download(h, url)).status).toBe(200);
+  });
+
+  it("answers a claim read behind the read that retired the account's pass read_failed, and issues nothing", async () => {
+    const h = build();
+    const holder = newSigner();
+    h.balances.set(holder.address, ID, 1n);
+    const url = (await claim(h, holder)).body.formats.apple as string;
+    h.balances.set(holder.address, ID, 0n);
+    // The download's read finds the loss, and the pass is retired.
+    expect((await download(h, url)).status).toBe(403);
+    expect(h.passes.issued()).toEqual([]);
+    // A node one block behind still shows the balance: older than the read
+    // that retired, it issues nothing.
+    h.balances.lag = 1;
+    const stale = await claim(h, holder);
+    expect([stale.status, stale.body]).toEqual([503, { error: "read_failed" }]);
+    expect(stale.headers["retry-after"]).toBeDefined();
+    expect(h.passes.issued()).toEqual([]);
+    // The balance returns. A node behind that, where the account holds
+    // nothing, is behind the read that retired too: no verdict on the account.
+    h.balances.lag = 0;
+    h.balances.set(holder.address, ID, 1n);
+    h.balances.set(holder.address, ID, 0n);
+    h.balances.set(holder.address, ID, 1n);
+    expect((await claim(h, holder)).status).toBe(200);
+    h.balances.set(holder.address, ID, 0n);
+    await checkHoldings(h.binding);
+    expect(h.passes.issued()).toEqual([]);
+    h.balances.lag = 2;
+    const behind = await claim(h, holder);
+    expect([behind.status, behind.body]).toEqual([503, { error: "read_failed" }]);
+    // At the head the account holds nothing, and is told so.
+    h.balances.lag = 0;
+    expect((await claim(h, holder)).status).toBe(403);
+  });
+
+  it("holds a claim to the block of the read that retired only where its read is older: one at that very block is a first claim", () => {
+    const passes = createAccountPassStore(defaultConfig({ manifestMode: "gated" }));
+    const account = newSigner().address;
+    const first = passes.claim(ID, account, 5n);
+    expect(passes.lostAt(ID, account)).toBeUndefined();
+    expect(passes.lost(ID, account, 7n)).toBe(true);
+    expect(passes.lostAt(ID, account)).toBe(7n);
+    // A read from before the one that retired issues nothing.
+    expect(passes.claim(ID, account, 6n)).toBeNull();
+    expect(passes.issued()).toEqual([]);
+    // A read at that very block is not older: a first claim, with new URLs.
+    const again = passes.claim(ID, account, 7n);
+    expect(again).not.toBeNull();
+    expect(again?.formats.apple).not.toBe(first?.formats.apple);
+    expect(passes.issuedAt(ID, account)).toBe(7n);
+  });
+
+  it("answers a download whose read was in flight when the pass was retired unknown_capability", async () => {
+    const h = build();
+    const holder = newSigner();
+    h.balances.set(holder.address, ID, 1n);
+    const url = (await claim(h, holder)).body.formats.apple as string;
+    // The download's read is taken at the block where the account holds, and
+    // its answer is held back.
+    const balanceOf = h.balances.balanceOf.bind(h.balances);
+    let reached: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const taken = new Promise<void>((resolve) => (reached = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    h.balances.balanceOf = async (contract, account, id, block) => {
+      const answer = await balanceOf(contract, account, id, block);
+      h.balances.balanceOf = balanceOf;
+      reached();
+      await released;
+      return answer;
+    };
+    const inFlight = download(h, url).then((res) => res);
+    await taken;
+    // Before it is back the balance leaves, and the holdings check retires the pass.
+    h.balances.set(holder.address, ID, 0n);
+    await checkHoldings(h.binding);
+    expect(h.passes.issued()).toEqual([]);
+    release();
+    const res = await inFlight;
+    expect([res.status, res.body]).toEqual([404, { error: "unknown_capability" }]);
+  });
+
+  it("never serves a download after the holdings check retired its pass, however close together the two reads come back", async () => {
+    // How often the retirement fell between the download's own lookup of
+    // its pass, after its read, and its answer, and stopped it: the gap this
+    // test is about.
+    let between = 0;
+    for (const order of ["the download's read first", "the holdings check's read first"] as const) {
+      for (let gap = 0; gap <= 8; gap += 1) {
+        const inner = build();
+        // Mount the server under a recorder: each lookup of the URL in the
+        // pass store, each retirement and each answer, in the order they happen.
+        const events: string[] = [];
+        const app = express();
+        app.use((_req, res, next) => {
+          const json = res.json.bind(res);
+          res.json = (body) => {
+            events.push(`answered ${res.statusCode}`);
+            return json(body);
+          };
+          next();
+        });
+        app.use(inner.app);
+        const h = { ...inner, app };
+        const { lost, resolve } = h.passes;
+        h.passes.lost = (...args) => {
+          const retired = lost(...args);
+          if (retired) {
+            events.push("retired");
+          }
+          return retired;
+        };
+        h.passes.resolve = (token) => {
+          const found = resolve(token);
+          events.push(found ? "live" : "gone");
+          return found;
+        };
+        const holder = newSigner();
+        h.balances.set(holder.address, ID, 1n);
+        const url = (await claim(h, holder)).body.formats.apple as string;
+        // Hold every balance read: each is taken at the block the node names.
+        const balanceOf = h.balances.balanceOf.bind(h.balances);
+        const held: Array<() => void> = [];
+        let onHeld: () => void = () => undefined;
+        h.balances.balanceOf = async (contract, account, id, block) => {
+          const answer = await balanceOf(contract, account, id, block);
+          return new Promise<bigint>((done) => {
+            held.push(() => done(answer));
+            onHeld();
+          });
+        };
+        const taken = (count: number) =>
+          new Promise<void>((done) => {
+            onHeld = () => {
+              if (held.length >= count) {
+                done();
+              }
+            };
+            onHeld();
+          });
+        // The download's read is taken at the block where the account holds.
+        const downloaded = download(h, url).then((res) => res);
+        await taken(1);
+        // The balance leaves, and the holdings check's read is taken a block later.
+        h.balances.set(holder.address, ID, 0n);
+        const checked = checkHoldings(h.binding);
+        await taken(2);
+        // Both answers reach the server in one turn of the event loop, `gap` steps apart.
+        events.length = 0;
+        const [first, second] = order === "the download's read first" ? [0, 1] : [1, 0];
+        held[first]?.();
+        for (let step = 0; step < gap; step += 1) {
+          await Promise.resolve();
+        }
+        held[second]?.();
+        const [answer] = await Promise.all([downloaded, checked]);
+        expect(h.passes.issued()).toEqual([]);
+        const retired = events.indexOf("retired");
+        const served = events.indexOf("answered 200");
+        expect(retired).not.toBe(-1);
+        if (served !== -1) {
+          // The pass was served: only ever before the retirement.
+          expect([order, gap, served < retired, answer.status]).toEqual([order, gap, true, 200]);
+        } else {
+          expect([order, gap, answer.status, answer.body]).toEqual([order, gap, 404, { error: "unknown_capability" }]);
+          if (events.slice(0, retired).includes("live")) {
+            between += 1;
+          }
+        }
+      }
+    }
+    expect(between).toBeGreaterThan(0);
   });
 
   it("changes nothing in a holdings check whose read cannot be taken", async () => {

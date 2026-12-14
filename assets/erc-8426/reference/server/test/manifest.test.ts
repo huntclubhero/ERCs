@@ -506,6 +506,36 @@ describe("capability URL rotation", () => {
     expect(after.updatedAt).toBe(before.updatedAt);
   });
 
+  it("stamps updatedAt when URLs are first minted for a token, each token with its own time", () => {
+    const config = defaultConfig();
+    const clock = createClock();
+    const store = createPassStore(config, clock.now);
+
+    const first = store.getManifest("1");
+    expect(first.updatedAt).toBe(Math.floor(clock.now() / 1000));
+    clock.advance(3_600_000);
+    // A token whose URLs are first minted an hour later carries that later
+    // time, and the first token keeps its own through a rotation.
+    expect(store.getManifest("2").updatedAt).toBe(first.updatedAt + 3600);
+    expect(store.rotateOnTransfer("1").updatedAt).toBe(first.updatedAt);
+  });
+
+  it("resolves an acquisition URL without a chain read in the public configuration", async () => {
+    const h = buildHarness({ manifestMode: "public" });
+    h.chain.setOwner(h.config.contract, TOKEN_ID, newSigner().address);
+    const manifest = await request(h.app).get(`/manifest/${TOKEN_ID}`);
+    expect(manifest.status).toBe(200);
+    // The URLs are public data here, issued to no account: there is nobody
+    // for a read to find entitled, and none is taken.
+    h.chain.failReads(true);
+    const download = await request(h.app).get(new URL(manifest.body.formats.apple as string).pathname);
+    expect(download.status).toBe(200);
+    expect(download.body.tokenId).toBe(TOKEN_ID);
+    // Nor is the answer marked no-store, as an answer on a gated acquisition
+    // URL is: a public pass is no account's alone.
+    expect(download.headers["cache-control"]).toBeUndefined();
+  });
+
   it("stops resolving a rotated capability URL over HTTP", async () => {
     const { app, passStore } = buildHarness();
 

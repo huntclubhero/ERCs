@@ -4,7 +4,7 @@ import { isAddressEqual, parseGwei, type Address, type Hex } from "viem";
 import { mintBlockGapSeconds, mintPendingBoundSeconds, MAX_CANCELLATIONS, type ServerConfig } from "./config.js";
 import { VerifierUnavailable, type SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
-import type { PassManifest, PassStore } from "./passStore.js";
+import { observeRead, olderThanHeld, type PassManifest, type PassStore } from "./passStore.js";
 import { mintedTokenIds, SendRefused, sendWasAnswered, type Fees, type LatestBlock, type MintChain } from "./mintChain.js";
 import { mintsCountedIn, type GapTransaction, type IssuedMintChallenge, type MintRecord, type MintStore, type SentTransaction } from "./mintStore.js";
 import { MAX_MESSAGE_CHARS } from "./authorize.js";
@@ -140,9 +140,18 @@ export function pickupHashOf(pickup: string): string {
 ///  account that the account still holds (a fresh read each), and `pending`
 ///  says a mint for it is not yet decided, with no id for it. Each holding is
 ///  read at the head the node names, which must be no older than the block
-///  that holds that token's mint. Throws when a read could not be taken, or
-///  only at an older block: a token is never dropped from the list because
-///  the node did not answer or has not reached its mint.
+///  that holds that token's mint. Each read is also an observation for the
+///  account the token's passes are issued to, as every ownership read of this
+///  server is (`observeRead`): where it finds that account no longer the
+///  owner, its URLs and links are retired. Throws when a read could not be
+///  taken, or only at a block older than the mint's, or is from before the
+///  block held for the token (`beforeHeld`) and does not find the account
+///  the owner that block is held with. Such a read is older than the block
+///  held, or it agrees with what is held and finds another account than this
+///  one the owner: either way it is no verdict on this account, which may
+///  hold the token now. A token is never dropped from the list because the
+///  node did not answer, has not reached its mint, or answers from before a
+///  state this server has already seen.
 async function mintedFor(records: MintRecord[], deps: MintDeps): Promise<{ tokenIds: string[]; pending?: true }> {
   const tokenIds: string[] = [];
   const minted = records.filter((record) => record.state === "minted" || record.state === "minted_several");
@@ -153,7 +162,12 @@ async function mintedFor(records: MintRecord[], deps: MintDeps): Promise<{ token
     }
     for (const tokenId of record.tokenIds ?? [record.tokenId!]) {
       const owner = await deps.chain.ownerOf(deps.config.contract, tokenId, head);
-      if (owner !== null && isAddressEqual(owner, record.account)) {
+      const holds = owner !== null && isAddressEqual(owner, record.account);
+      const { older, before } = observeRead(deps.passStore, tokenId, owner, head);
+      if (older || (before && !holds)) {
+        throw new Error("the read is from before the block held for the token, and is no verdict on the account");
+      }
+      if (holds) {
         tokenIds.push(tokenId);
       }
     }
@@ -165,9 +179,12 @@ async function mintedFor(records: MintRecord[], deps: MintDeps): Promise<{ token
 ///
 ///  Anyone can ask for a challenge for any account, so nothing here reserves
 ///  a token id, counts against a limit, or uses up eligibility, and nothing
-///  here sends anything: it reads the record, and its only write is the
-///  nonce with the claimed account and the pickup hash. The minter's line is
-///  advanced by verified requests and by the timer, never by this endpoint.
+///  here sends anything: it reads the record, and its only write of its own
+///  is the nonce with the claimed account and the pickup hash. What its
+///  reads of the chain find is acted on as for any other read: a token the
+///  account no longer owns has its URLs retired (`mintedFor`). The minter's
+///  line is advanced by verified requests and by the timer, never by this
+///  endpoint.
 ///
 ///  The eligibility function is not consulted here. Its answer would tell
 ///  anyone whether an address may mint, so this server gives it only after
@@ -197,12 +214,21 @@ export async function mintChallenge(input: { account: Address; pickupHash?: stri
   // balance; the commit applies it again, and that is the check that counts.
   // The pending answer carries `delayed` while a stated condition does not
   // hold: as the line last found it for any of the account's pending mints
-  // (each step writes its verdict on the record), past the documented time,
-  // or where this endpoint's own read of the head gets no answer or shows
-  // the chain not making blocks or the fee above the ceiling.
+  // (each step writes its verdict on the record, with its time), past the
+  // documented time, or where this endpoint's own read of the head gets no
+  // answer or shows the chain not making blocks or the fee above the ceiling.
+  // The line's verdict stands for one block gap and no longer: "A read counts
+  // ... only where a node or bundler answered it within the gap before the
+  // Pass Issuer answers". A verdict the line keeps finding carries the time
+  // of its newest step (`writeVerdict`), and the timer in server.ts steps
+  // inside the default block gap. Where nothing carries the line, an old
+  // verdict says nothing, and the read of the head below is all this
+  // endpoint goes by.
   if (names.pending) {
     const open = records.filter((record) => record.state === "open");
-    let delayed = open.some((record) => record.verdict?.delayed === true || pastDocumentedTime(record, config, now()));
+    const gapMs = mintBlockGapSeconds(config) * 1000;
+    const found = (record: MintRecord) => record.verdict?.delayed === true && now() - record.verdict.atMs <= gapMs;
+    let delayed = open.some((record) => found(record) || pastDocumentedTime(record, config, now()));
     if (!delayed) {
       try {
         delayed = !chainHolds(await deps.mintChain.latestBlock(), config, now());
@@ -574,11 +600,17 @@ async function answerInWindow(record: MintRecord, deps: MintDeps): Promise<Outco
     return refusal(503, "read_failed");
   }
 
+  // The read is an observation for whichever account the token's passes are
+  // issued to (`observeRead`): this account or, where a reorganization gave
+  // the id to another first, that one.
+  const { older } = observeRead(passStore, tokenId, owner, head);
+
   // 5. The read was taken at a block no older than the mint's and the account
-  //    is not the owner: the token has moved. The read is also the
-  //    observation that retires whatever was issued to the account.
+  //    is not the owner: the token has moved. Where the passes were issued to
+  //    the account, the observation above retired them. This endpoint
+  //    answers `not_owner` also where the read is older than the block held
+  //    for the account: here the bullet The fresh read states the answer.
   if (owner === null || !isAddressEqual(owner, account)) {
-    passStore.retireOnLoss(tokenId, account, head);
     return refusal(403, "not_owner");
   }
 
@@ -591,9 +623,9 @@ async function answerInWindow(record: MintRecord, deps: MintDeps): Promise<Outco
   //    any claim, that retirement is compared with the block on which the
   //    other account was last found entitled: a read older than it may
   //    reflect an earlier state of the chain, and is `read_failed`, with
-  //    nothing retired or issued.
-  const held = passStore.datedAt(tokenId);
-  if (last !== undefined && !issuedToAccount && held !== undefined && head < held) {
+  //    nothing retired or issued. A read at or after that block was the
+  //    observation above, and the other account's URLs are retired already.
+  if (older) {
     return refusal(503, "read_failed");
   }
   // The record says the answer issues URLs to the account before any is
@@ -610,9 +642,17 @@ async function answerInWindow(record: MintRecord, deps: MintDeps): Promise<Outco
     }
     record = { ...record, manifestIssued: true, version: record.version + 1 };
   }
+  // That write was awaited, and the pass store can have changed under it:
+  // the account can have sold, and the buyer claimed on a newer read. So the
+  // test is made again here, in the step that issues, and the account the
+  // passes are issued to is read again, never taken from before the wait. A
+  // read that has become the older one issues nothing and retires nothing.
+  if (olderThanHeld(passStore, tokenId, owner, head)) {
+    return refusal(503, "read_failed");
+  }
+  const issuedNow = passStore.lastIssuedTo(tokenId);
   let manifest: PassManifest;
-  if (issuedToAccount) {
-    passStore.foundEntitled(tokenId, account, head);
+  if (issuedNow !== undefined && isAddressEqual(issuedNow, account)) {
     manifest = passStore.getManifest(tokenId);
   } else {
     passStore.recordIssuance(tokenId, account, { block: head, byMint: true });
@@ -709,14 +749,18 @@ function chainHolds(block: LatestBlock, config: ServerConfig, nowMs: number): bo
   return making && underCeiling;
 }
 
-/// Put the line's verdict for a record on the record, with its time, where it
-///  changed and the record is still pending, so that the mint challenge
-///  endpoint, which never moves the line, gives the same pending answer the
-///  mint endpoint gives. A write that fails or finds the record moved is
-///  left: the next step writes it again.
+/// Put the line's verdict for a record on the record, with its time, where
+///  the record is still pending, so that the mint challenge endpoint, which
+///  never moves the line, gives the same pending answer the mint endpoint
+///  gives. A verdict that did not change is not written again, with one
+///  exception: `delayed` is written with the time of every step that finds
+///  it, since that endpoint repeats it only while the reads behind it are no
+///  older than one block gap. A write that fails or finds the record moved
+///  is left: the next step writes it again.
 async function writeVerdict(deps: MintDeps, record: MintRecord, verdict: { delayed: boolean; unpaid?: true }, nowMs: number): Promise<void> {
   // A record with no verdict on it is one the line found not delayed.
-  if ((record.verdict?.delayed ?? false) === verdict.delayed && record.verdict?.unpaid === verdict.unpaid) {
+  const unchanged = (record.verdict?.delayed ?? false) === verdict.delayed && record.verdict?.unpaid === verdict.unpaid;
+  if (unchanged && (!verdict.delayed || record.verdict?.atMs === nowMs)) {
     return;
   }
   try {

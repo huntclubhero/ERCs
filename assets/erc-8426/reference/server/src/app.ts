@@ -5,11 +5,11 @@ import { assertMintTiming, type ServerConfig } from "./config.js";
 import type { NonceStore } from "./nonceStore.js";
 import type { SignatureVerifier } from "./verifiers.js";
 import type { ChainReader } from "./chainReader.js";
-import { olderThanHeld, type PassStore, type PassFormat } from "./passStore.js";
+import { observeRead, olderThanHeld, type PassStore, type PassFormat } from "./passStore.js";
 import { buildChallengeMessage, generateSiweNonce } from "./siwe.js";
 import { normalizeTokenId, type AssetNamespace } from "./caip.js";
 import { authorize, statusFor, type AuthorizeResult, type AuthorizeTarget } from "./authorize.js";
-import { authorizeCapabilityAction, capabilityStatusFor, resolveActionLink } from "./capability.js";
+import { authorizeCapabilityAction, capabilityStatusFor, readForIssuedTo, resolveActionLink } from "./capability.js";
 import { executeAction } from "./actions.js";
 import { createRepeatStore, requestKey, type Outcome, type RepeatStore } from "./repeatStore.js";
 import type { MintChain } from "./mintChain.js";
@@ -71,18 +71,32 @@ async function entitlementTag(deps: AppDeps, tokenId: string): Promise<string> {
   }
 }
 
-/// Apply what a fresh ownership read observed to the token's passes, where
-///  the reader dated the read. A read that finds the account still the owner
+/// Apply what the fresh ownership read behind a signed proof found to the
+///  token's passes (`observeRead`), whichever account the proof is from. A
+///  read that finds the account the passes are issued to still the owner
 ///  moves its pass's date forward. A read that finds it no longer the owner
 ///  is the observation of a loss of entitlement (Gated acquisition), and
-///  retires the URLs and links issued to that account on this very request,
-///  unless the read is older than the block held for the account (see
-///  `olderThanHeld`). Such a read comes from a node behind the one that last
-///  found the account entitled: it retires nothing and is no verdict on the
-///  account, so `not_owner` (which says do not retry) becomes `read_failed`,
-///  as the ERC-1155 path answers the same read. The nonce is spent either
-///  way, before the read, so the retry is a fresh challenge. Returns the
-///  result to answer with.
+///  retires the URLs and links issued to that account on this very request:
+///  on its own refused proof, on the new owner's proof, on a third account's
+///  refused one. Not where the read is older than the block held (see
+///  `olderThanHeld`): such a read retires nothing.
+///
+///  A refusal is no verdict where the read behind it is from before the
+///  block held (`beforeHeld`), whatever owner that read finds: also where it
+///  agrees with what is held, and the account it finds the owner is served
+///  on it. Such a read is at a lower block than one this server has already
+///  read at (a node behind the one it last read through, or a chain that a
+///  reorganization cut back), and the account it refuses may have become the
+///  owner since. So a `not_owner` that rests on it (which says do not retry)
+///  becomes `read_failed`, as the ERC-1155 path answers the same read:
+///  "Where it can tell that the read is older than that one, it SHOULD answer
+///  the request as `read_failed` and not as `not_owner`" (Gated acquisition).
+///  That holds for the account the passes are issued to and for any other,
+///  and only a refusal on a read at or after the block held is `not_owner`.
+///  The nonce is spent either way, before the read, so the retry is a fresh
+///  challenge. An account that a read older than the block held finds the
+///  owner is admitted to nothing on it: each route tests that where it acts
+///  (`olderThanHeld` again). Returns the result to answer with.
 ///
 ///  This is the only way this server learns of a loss: it takes no transfer
 ///  events. A server that does keeps, for each account, the block of the read
@@ -94,16 +108,20 @@ async function entitlementTag(deps: AppDeps, tokenId: string): Promise<string> {
 ///  binding's balance, a read at the transfer's block decides, and where that
 ///  read cannot be taken the transfer retires nothing.
 function observe(passStore: PassStore, tokenId: string, result: AuthorizeResult): AuthorizeResult {
-  if (result.account === undefined || result.block === undefined) {
+  // Only a result that rests on the ownership read says who the owner is: the
+  // proven account where the proof was admitted, and whoever the read found
+  // where it was refused as `not_owner`.
+  let owner: Address | null;
+  if (result.ok) {
+    owner = result.account;
+  } else if (result.error === "not_owner" && result.owner !== undefined) {
+    owner = result.owner;
+  } else {
     return result;
   }
-  if (result.ok) {
-    passStore.foundEntitled(tokenId, result.account, result.block);
-  } else if (result.error === "not_owner") {
-    if (olderThanHeld(passStore, tokenId, result.account, result.block)) {
-      return { ok: false, error: "read_failed" };
-    }
-    passStore.retireOnLoss(tokenId, result.account, result.block);
+  const { before } = observeRead(passStore, tokenId, owner, result.block);
+  if (before && !result.ok) {
+    return { ok: false, error: "read_failed" };
   }
   return result;
 }
@@ -131,9 +149,36 @@ export function createApp(deps: AppDeps): Express {
     }
   }
   const app = express();
+  // Every answer on a capability link, a refusal included, is served so that
+  // the link does not leak: no `Referer` from anything the answer loads or
+  // links to, no index entry if it leaks all the same, no copy in a shared
+  // cache (Pass Issuer requirements). The three headers are set before the
+  // body is read, so that a request whose body cannot be read is answered
+  // with them too.
+  app.use("/links", (_req, res, next) => {
+    res.set({ "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex", "Cache-Control": "no-store" });
+    next();
+  });
+  // An acquisition URL of the gated configuration is a possession proof, and
+  // what it yields is the pass of one account: no answer on one, a refusal
+  // included, is kept by a cache. Under the ERC-1155 binding every
+  // acquisition URL is gated. In the public configuration the URLs of an
+  // ERC-721 token are public data, and its answers are left as they are.
+  const noStore = (_req: Request, res: Response, next: NextFunction): void => {
+    res.set("Cache-Control", "no-store");
+    next();
+  };
+  if (config.manifestMode === "gated") {
+    app.use("/passes", noStore);
+  }
+  app.use("/erc1155/passes", noStore);
   // A proof body carries a short SIWE message and a signature; nothing larger
-  // is legitimate, and authorize() caps the message again before parsing.
-  app.use(express.json({ limit: "16kb" }));
+  // is legitimate, and authorize() caps the message again before parsing. A
+  // compressed body is not accepted either: nothing this server reads needs
+  // one, inflating is work done for a caller not yet authenticated, and with
+  // it off every refusal of the parser carries one of its own types (see
+  // `unreadable`).
+  app.use(express.json({ limit: "16kb", inflate: false }));
 
   // Issue a challenge for one (account, token, action) with a fresh single-use
   // nonce and a short expiry. Shared by POST /challenge and the gated
@@ -273,6 +318,13 @@ export function createApp(deps: AppDeps): Express {
         if (!result.ok) {
           return { status: statusFor(result.error), body: { error: result.error } };
         }
+        // The proven account is the owner at the read's block. Where that
+        // block is before the one held for the account the passes are issued
+        // to, the read is of an earlier state of the chain: an earlier owner
+        // behind a node that has not seen the sale. Nothing runs on it.
+        if (olderThanHeld(passStore, target.tokenId, result.account, result.block)) {
+          return { status: 503, body: { error: "read_failed" } };
+        }
         return { status: 200, body: { ok: true, ...executeAction(target, result.account) } };
       });
       if (outcome.status === 200) {
@@ -354,7 +406,10 @@ export function createApp(deps: AppDeps): Express {
         // reflect an earlier state of the chain, so the claim is answered
         // read_failed and nothing is retired or issued. Where the previous
         // account's pass holds no block, or the claim's read names none, the
-        // two cannot be compared, and the claim is served. The very
+        // two cannot be compared, and the claim is served. (Where they can be
+        // compared and the read is not older, the read was the observation,
+        // and the previous account's URLs are retired already: see
+        // `observe`.) The test is made here, in the step that issues. The very
         // first claim for a token rotates too: links a pass generator minted
         // before any claim were issued to no one (issuedTo undefined) and
         // would refuse the owner's own tap as not_owner, so they are re-minted
@@ -365,12 +420,11 @@ export function createApp(deps: AppDeps): Express {
         // server that extends entitlement (ERC-4907 users, delegates) keeps a
         // set of issued-to accounts per token and retires only the URLs of
         // the account whose entitlement ended.
-        const last = passStore.lastIssuedTo(tokenId);
-        const held = passStore.datedAt(tokenId);
-        if (last !== undefined && !isAddressEqual(last, gate.account) && held !== undefined && gate.block !== undefined && gate.block < held) {
+        if (olderThanHeld(passStore, tokenId, gate.account, gate.block)) {
           refuse(res, 503, { error: "read_failed" });
           return;
         }
+        const last = passStore.lastIssuedTo(tokenId);
         passStore.recordIssuance(tokenId, gate.account, { block: gate.block });
         if (last === undefined || !isAddressEqual(last, gate.account)) {
           passStore.rotateOnTransfer(tokenId);
@@ -405,14 +459,41 @@ export function createApp(deps: AppDeps): Express {
   // the endpoint that would stream a signed Apple .pkpass or redirect to a Save
   // to Google Wallet link; here it only proves the capability mapping and its
   // rotation. A token that has rotated away no longer resolves.
+  //
+  // In the gated configuration the URL is a possession proof, so it is
+  // resolved behind the fresh read, as an action link is: "a Pass Issuer in
+  // the gated configuration SHOULD take the same read when resolving an
+  // acquisition URL to a pass file, so that a sold token's pass stops
+  // downloading as well" (Acquisition URLs). The account read for is the one
+  // the token's URLs are issued to. In the public configuration the URLs are
+  // public data, issued to no account, and no read is taken.
   app.get(
     "/passes/:format/:token",
     wrap(async (req, res) => {
       const format = req.params.format as PassFormat;
-      const binding = passStore.resolveCapability(String(req.params.token));
+      const token = String(req.params.token);
+      const binding = passStore.resolveCapability(token);
       if (!binding || binding.format !== format) {
         res.status(404).json({ error: "unknown_capability" });
         return;
+      }
+      if (config.manifestMode === "gated") {
+        // The URL and the account it is issued to are looked up again once
+        // the read is back (see `readForIssuedTo`).
+        const issued = () => (passStore.resolveCapability(token) ? { issuedTo: passStore.lastIssuedTo(binding.tokenId) } : null);
+        const read = await readForIssuedTo(deps, binding.tokenId, issued);
+        if (!read.ok) {
+          refuse(res, capabilityStatusFor(read.error), { error: read.error });
+          return;
+        }
+        // That test was made inside `readForIssuedTo`, a step before this
+        // one, and another request's read that came back in the same turn can
+        // have retired the URL in between. It is looked up once more here, in
+        // the step that answers, and nothing is served on a URL that is gone.
+        if (passStore.resolveCapability(token) === null) {
+          refuse(res, capabilityStatusFor("unknown_capability"), { error: "unknown_capability" });
+          return;
+        }
       }
       // Stub: a real server would set Content-Type application/vnd.apple.pkpass
       // and stream the signed bundle, or redirect to the Google save link.
@@ -428,7 +509,16 @@ export function createApp(deps: AppDeps): Express {
   // The request is guarded like the gated manifest, by a signed proof carried
   // in the same headers, but for the rotate action: an acquire proof cannot
   // rotate, and a rotate proof cannot acquire or act. The proof's fresh read
-  // means only the current owner can rotate.
+  // means only the current owner can rotate. A rotation issues, so it is held
+  // to the same test as a claim: an account other than the one the passes
+  // are issued to, found the owner on a read older than the block held, is
+  // refused as read_failed, with nothing retired or issued. The account the
+  // passes are issued to is served on such a read where it still finds that
+  // account the owner. Every read that finds it the owner moves the date of
+  // its pass forward, whoever asked, so a rule that held its own rotation to
+  // the newest of those reads would let whoever follows a leaked link keep
+  // the rotation failing, and rotation on request is its only remedy for
+  // that link.
   //
   // Rotation changes state, so it takes the same repeat treatment as /action:
   // an identical repeat (same proof headers, same fresh read) gets the first
@@ -455,6 +545,12 @@ export function createApp(deps: AppDeps): Express {
             status: gate.status,
             body: gate.challenge ? { error: gate.error, challenge: gate.challenge } : { error: gate.error },
           };
+        }
+        // The same test as a claim by another account, made in the step that
+        // issues: an earlier owner behind a node that has not seen the sale
+        // is the owner at that node's head, and rotates nothing there.
+        if (olderThanHeld(passStore, tokenId, gate.account, gate.block)) {
+          return { status: 503, body: { error: "read_failed" } };
         }
         // The proven owner is who the fresh links are issued to. The response
         // carries no acquisition URL: "a proof for any other action MUST NOT
@@ -496,7 +592,6 @@ export function createApp(deps: AppDeps): Express {
         res.status(404).json({ error: "unknown_capability" });
         return;
       }
-      res.setHeader("Cache-Control", "no-store");
       res.status(200).json({ tokenId: binding.tokenId, action: binding.action, method: "POST", executed: false });
     }),
   );
@@ -539,6 +634,14 @@ export function createApp(deps: AppDeps): Express {
           tokenId: result.binding.tokenId,
           action: result.binding.action,
         };
+        // The read was tested inside `authorizeCapabilityAction`, two steps
+        // before this one, and another request's read that came back in the
+        // same turn can have retired the link in between: the buyer's claim,
+        // for one. The link is looked up once more here, in the very step
+        // that runs the action, and nothing runs on a link that is gone.
+        if (resolveActionLink(capability, deps) === null) {
+          return { status: capabilityStatusFor("unknown_capability"), body: { error: "unknown_capability" } };
+        }
         return { status: 200, body: { ok: true, ...executeAction(target, result.owner) } };
       });
       if (outcome.status === 200) {
@@ -561,11 +664,14 @@ export function createApp(deps: AppDeps): Express {
       now,
     };
     const mintChallengeUrl = `${config.baseUrl}/mint/challenge`;
-    // Every answer of the two mint routes: never cached, a pending answer
-    // (202), an `already_minted` that says `pending` (409) and a failed read
-    // (503) say when to come back, and a 401 points at the mint challenge
-    // endpoint. A pending answer that says `delayed` carries a `Retry-After`
-    // that reflects the longer wait.
+    // Every answer the two mint routes give through here: never cached, a
+    // pending answer (202), an `already_minted` that says `pending` (409) and
+    // a failed read (503) say when to come back, and a 401 points at the mint
+    // challenge endpoint. A pending answer that says `delayed` carries a
+    // `Retry-After` that reflects the longer wait. One answer of the two
+    // routes does not pass through here, and carries no `Cache-Control`: the
+    // mint challenge endpoint's 400 for a query it cannot read (no address
+    // that parses, or a pickup hash that is not one).
     const answer = (res: Response, outcome: Outcome): void => {
       res.setHeader("Cache-Control", "no-store");
       if (outcome.status === 202 || outcome.body.pending === true) {
@@ -691,13 +797,16 @@ export function createApp(deps: AppDeps): Express {
           const holding = await readHolding(binding, tokenId, account);
           block = holding.block;
           if (!holding.entitled) {
-            // A "below the minimum" older than the account's own pass comes
-            // from a node behind the one that admitted it: no verdict, so it
-            // is thrown as a read that could not be taken. Otherwise the loss
-            // is real, and it is acted on here, on the request that found it.
-            const dated = binding.passes.issuedAt(tokenId, account);
-            if (dated !== undefined && block < dated) {
-              throw new Error("read older than the pass");
+            // A "below the minimum" older than the block held for the pair
+            // (the date of its pass or, once that pass is retired, the block
+            // of the read that retired it) comes from a node behind the one
+            // this server read through, or from a chain that a reorganization
+            // cut back: no verdict, so it is thrown as a read that could not
+            // be taken. Otherwise the loss is real, and it is acted on here,
+            // on the request that found it.
+            const held = binding.passes.issuedAt(tokenId, account) ?? binding.passes.lostAt(tokenId, account);
+            if (held !== undefined && block < held) {
+              throw new Error("read older than the block held for the pair");
             }
             binding.passes.lost(tokenId, account, block);
           }
@@ -707,8 +816,15 @@ export function createApp(deps: AppDeps): Express {
           refuse(res, gate.status, gate.challenge ? { error: gate.error, challenge: gate.challenge } : { error: gate.error });
           return;
         }
+        // Made in the step that issues: a claim read at a block older than
+        // the read that retired the pair's last pass issues nothing.
+        const manifest = binding.passes.claim(tokenId, gate.account, block);
+        if (manifest === null) {
+          refuse(res, 503, { error: "read_failed" });
+          return;
+        }
         res.setHeader("Cache-Control", "no-store");
-        res.status(200).json(binding.passes.claim(tokenId, gate.account, block));
+        res.status(200).json(manifest);
       }),
     );
 
@@ -717,13 +833,83 @@ export function createApp(deps: AppDeps): Express {
     app.get(
       "/erc1155/passes/:format/:token",
       wrap(async (req, res) => {
-        const outcome = await resolveAccountPass(binding, String(req.params.format), String(req.params.token));
+        const token = String(req.params.token);
+        const outcome = await resolveAccountPass(binding, String(req.params.format), token);
+        // The pass was found live a step before this one, and another
+        // request's read that came back in the same turn can have retired it
+        // in between: looked up once more here, in the step that answers.
+        if (outcome.status === 200 && binding.passes.resolve(token) === null) {
+          refuse(res, 404, { error: "unknown_capability" });
+          return;
+        }
         refuse(res, outcome.status, outcome.body);
       }),
     );
   }
 
+  // Last: a request no route answered, because it never reached one or
+  // because the route threw. Express would answer either with an HTML page
+  // that prints the error and its stack. A request the server could not read
+  // (a body that is not JSON, is over the size limit, is compressed or is in
+  // a charset that is not UTF, a path that does not decode) is malformed, and
+  // is refused as one: `invalid_request`, as JSON
+  // like every other refusal. Anything else is this server's own fault: it is
+  // logged here and answered `internal_error`, a code of this server's own
+  // (Refusal responses allows one for a condition the list does not cover),
+  // with nothing of the error in the answer. Never cached, as no answer of
+  // a capability link is, and none of the mint endpoints but the mint
+  // challenge endpoint's own 400 (see `answer` above).
+  app.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    if (unreadable(error)) {
+      res.status(400).json({ error: "invalid_request" });
+      return;
+    }
+    console.error(error);
+    res.status(500).json({ error: "internal_error" });
+  });
+
   return app;
+}
+
+/// The errors body-parser documents for a request it could not read, of
+///  those that can occur with the parser as it is set up here:
+///   - `entity.parse.failed`: the body is not JSON;
+///   - `entity.too.large`: the body is over the size limit;
+///   - `charset.unsupported`: the body is in a charset that is not UTF;
+///   - `encoding.unsupported`: the body is compressed (`inflate` is off);
+///   - `request.size.invalid`: the body's length is not its Content-Length;
+///   - `request.aborted`: the client gave up while the body was read.
+///  Its other types are not a caller's doing and are left out:
+///  `entity.verify.failed` and `parameters.too.many` belong to options and
+///  to a parser this server does not use, and `stream.encoding.set` and
+///  `stream.not.readable` are faults of the server's own.
+const UNREADABLE_BODY = new Set([
+  "entity.parse.failed",
+  "entity.too.large",
+  "charset.unsupported",
+  "encoding.unsupported",
+  "request.size.invalid",
+  "request.aborted",
+]);
+
+/// Whether Express itself refused the request as one it could not read: its
+///  body parser, with one of the types above, or its router, which throws a
+///  URIError that it marks with status 400 for a path that does not decode.
+///  Told by exactly these marks. An error that a collaborator threw can
+///  carry another type and a status of its own (that of an RPC answer, for
+///  example), or be a URIError without that mark: such an error is not the
+///  caller's doing, and is answered as the server's own fault.
+function unreadable(error: unknown): boolean {
+  const { type, status } = (error ?? {}) as { type?: unknown; status?: unknown };
+  if (error instanceof URIError) {
+    return status === 400;
+  }
+  return typeof type === "string" && UNREADABLE_BODY.has(type);
 }
 
 /// The proof headers as presented. Each name form is a pair: both unprefixed

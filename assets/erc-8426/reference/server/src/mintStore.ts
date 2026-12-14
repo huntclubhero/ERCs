@@ -147,7 +147,10 @@ export interface MintRecord {
   /// The last verdict of the line on this pending record, and when it was
   ///  found: whether a stated condition of the documented time did not hold
   ///  (`delayed`), and whether a send at its nonce was refused for lack of
-  ///  funds (`unpaid`). Written by mint.ts only where it changed.
+  ///  funds (`unpaid`). Written by mint.ts where it changed, and for
+  ///  `delayed` at every step that finds it: `atMs` is then the time of the
+  ///  newest such step, and the mint challenge endpoint repeats `delayed`
+  ///  only while that is no older than one block gap.
   verdict?: { delayed: boolean; unpaid?: true; atMs: number };
   /// When a node first took a send at the record's nonce after a refusal for
   ///  lack of funds ended `unpaid`. The documented time runs from here, not

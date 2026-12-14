@@ -23,6 +23,9 @@ import { normalizeTokenId } from "./caip.js";
 ///     at a block at or after that date. A node that lags answers from the past, and gives the
 ///     same answer however often it is asked; what it cannot do is answer for
 ///     a block it has not reached.
+///   - The block of the read that retired a pair's pass stays held for the
+///     pair. A claim read at an older block is from before a state this
+///     server has seen: it issues nothing, and is no verdict on the account.
 ///
 ///  Only the gated configuration is built, with one pass per pair and no
 ///  action links. Per unit passes, delegates, a minimum per id and a
@@ -50,8 +53,10 @@ export interface AccountPassStore {
   /// The manifest of the pair, read as entitled at `block`. An account not in
   ///  the issued set is making its first claim and is issued URLs of its own,
   ///  dated with that block. An account already in the set keeps its URLs,
-  ///  and the date moves forward to the newer read.
-  claim(tokenId: string, account: Address, block: bigint): PassManifest;
+  ///  and the date moves forward to the newer read. Null, with nothing
+  ///  issued, where the account is not in the set and the read is older than
+  ///  the read that retired its last pass (`lostAt`).
+  claim(tokenId: string, account: Address, block: bigint): PassManifest | null;
   resolve(token: string): AccountPassBinding | null;
   /// The block the pair's pass is dated with, or undefined when the account
   ///  is not in the issued set.
@@ -66,6 +71,11 @@ export interface AccountPassStore {
   ///  or after the block its pass is dated with; an older read changes
   ///  nothing. Returns whether the pass was retired.
   lost(tokenId: string, account: Address, block: bigint): boolean;
+  /// The newest block at which a read retired a pass of the pair (`lost`), or
+  ///  undefined where none ever did. Kept after the retirement, when the
+  ///  account is no longer in the issued set and no other block is held for
+  ///  the pair. It only moves forward.
+  lostAt(tokenId: string, account: Address): bigint | undefined;
   /// The issued set: every pair with a live pass.
   issued(): Array<{ tokenId: string; account: Address }>;
 }
@@ -83,6 +93,8 @@ export function createAccountPassStore(config: ServerConfig, now: () => number =
   // "<id>:<account>" -> the pair's live pass. Membership is the issued set.
   const passes = new Map<string, AccountPass>();
   const bindings = new Map<string, AccountPassBinding>();
+  // "<id>:<account>" -> the newest block at which a read retired the pair's pass.
+  const lostAt = new Map<string, bigint>();
   const key = (tokenId: string, account: Address) => `${normalizeTokenId(tokenId)}:${getAddress(account)}`;
 
   return {
@@ -90,6 +102,10 @@ export function createAccountPassStore(config: ServerConfig, now: () => number =
       const pair = key(tokenId, account);
       let pass = passes.get(pair);
       if (!pass) {
+        const retired = lostAt.get(pair);
+        if (retired !== undefined && block < retired) {
+          return null;
+        }
         pass = {
           apple: randomBytes(32).toString("base64url"),
           google: randomBytes(32).toString("base64url"),
@@ -140,7 +156,15 @@ export function createAccountPassStore(config: ServerConfig, now: () => number =
       bindings.delete(pass.apple);
       bindings.delete(pass.google);
       passes.delete(pair);
+      const kept = lostAt.get(pair);
+      if (kept === undefined || block > kept) {
+        lostAt.set(pair, block);
+      }
       return true;
+    },
+
+    lostAt(tokenId, account) {
+      return lostAt.get(key(tokenId, account));
     },
 
     issued() {
@@ -180,6 +204,12 @@ export async function resolveAccountPass(binding: Erc1155Binding, format: string
   } catch {
     return { status: 503, body: { error: "read_failed" } };
   }
+  // The read was awaited, and another request's read can have retired the
+  // pass while it was in flight: the URL is looked up again, and one that is
+  // gone answers as any retired URL does.
+  if (binding.passes.resolve(token) === null) {
+    return { status: 404, body: { error: "unknown_capability" } };
+  }
   if (holding.entitled) {
     binding.passes.foundEntitled(found.tokenId, found.account, holding.block);
     return { status: 200, body: { stub: true, format: found.format, tokenId: found.tokenId, account: found.account } };
@@ -187,8 +217,9 @@ export async function resolveAccountPass(binding: Erc1155Binding, format: string
   // Below the minimum. If the read is at or after the block the pass is dated
   // with, the account lost entitlement and the pass is retired on this very
   // request. If the read is older than the pass, it comes from a node behind
-  // the one that admitted the claim: it says nothing about now, retires
-  // nothing, and is answered as a read that could not be taken.
+  // the one that admitted the claim, or from a chain that a reorganization
+  // cut back: it says nothing about now, retires nothing, and is answered as
+  // a read that could not be taken.
   return binding.passes.lost(found.tokenId, found.account, holding.block)
     ? { status: 403, body: { error: "not_owner" } }
     : { status: 503, body: { error: "read_failed" } };

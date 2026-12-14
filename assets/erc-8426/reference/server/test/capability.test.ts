@@ -208,6 +208,37 @@ describe("capability action links (The capability configuration)", () => {
     expect((await request(h.app).get("/links/not-a-capability")).status).toBe(404);
   });
 
+  it("serves every answer on a capability link with Referrer-Policy: no-referrer, X-Robots-Tag: noindex and Cache-Control: no-store, refusals included", async () => {
+    const h = buildHarness({ manifestMode: "gated" });
+    const links = await issuePassTo(h, newSigner());
+
+    // "A Pass Issuer SHOULD serve every page reached through a capability
+    // link" with the three, "so that the link does not leak through the
+    // `Referer` header of anything the page loads or links to, is not indexed
+    // if it leaks, and is not retained by a shared cache". A refusal is
+    // reached through the link as much as a success is.
+    const answers = [
+      await request(h.app).get(links.feed!),
+      await follow(h, links.feed!),
+      await follow(h, links.feed!, { action: "water" }),
+      await request(h.app).get("/links/not-a-capability"),
+      await follow(h, "/links/not-a-capability"),
+      await request(h.app).post(links.feed!).set("Content-Type", "application/json").send("{not json"),
+    ];
+    h.chain.failReads(true);
+    answers.push(await follow(h, links.feed!));
+    h.chain.failReads(false);
+    h.chain.setOwner(h.config.contract, TOKEN_ID, newSigner().address);
+    answers.push(await follow(h, links.feed!));
+
+    expect(answers.map((res) => res.status)).toEqual([200, 200, 400, 404, 404, 400, 503, 403]);
+    for (const res of answers) {
+      expect(res.headers["referrer-policy"]).toBe("no-referrer");
+      expect(res.headers["x-robots-tag"]).toBe("noindex");
+      expect(res.headers["cache-control"]).toBe("no-store");
+    }
+  });
+
   it("has no action links in the public configuration", async () => {
     const h = buildHarness({ manifestMode: "public" });
     h.chain.setOwner(h.config.contract, TOKEN_ID, newSigner().address);
